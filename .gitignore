@@ -1,0 +1,10 @@
+/magpie
+*.exe
+*.test
+*.out
+.DS_Store
+.idea/
+.vscode/
+*.db
+*.gguf
+/dist/
