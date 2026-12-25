@@ -1,6 +1,6 @@
 # Magpie
 
-Local semantic search and embedding for any corpus. One Rust binary, no cloud, no Ollama: `fastembed` runs pure-Rust Candle backends (default: Google's EmbeddingGemma 2, 270M); SQLite stores unit-normalized vectors; cosine ranking is a plain dot product. No ONNX Runtime unless you opt in.
+Stateless local embeddings. One Rust binary, no cloud, no Ollama: `fastembed` runs pure-Rust Candle backends (default: Google's EmbeddingGemma 2, 270M). OpenAI-compatible `POST /v1/embeddings` over HTTP, plus a matching one-shot CLI. No vector database, no index — Magpie only embeds. No ONNX Runtime unless you opt in.
 
 On macOS (Apple Silicon), builds enable Candle Metal automatically. EmbeddingGemma 2 uses BF16 on Metal; other Candle models use F32. Force CPU with `--device cpu`.
 
@@ -23,40 +23,26 @@ Requires Rust 1.88+.
 # Download/cache google/embeddinggemma-2 under ~/.cache/magpie
 magpie setup
 
-# Index chunks (stdin JSON → stdout JSON)
-echo '{
-  "namespace": "/abs/path/to/project",
-  "upsert": [
-    {"id": "src/main.rs:1", "hash": "sha256:abc", "text": "fn main() {}"}
-  ],
-  "delete_ids": []
-}' | magpie sync
+# One-shot embed (stdin JSON → stdout JSON; same shape as POST /v1/embeddings)
+echo '{"input": ["hello world", "another passage"]}' | magpie embed
 
-# Search
-echo '{
-  "namespace": "/abs/path/to/project",
-  "query": "program entrypoint",
-  "limit": 10
-}' | magpie search
-
-# HTTP daemon (OpenAI-compatible embeddings + sync/search)
+# HTTP daemon
 magpie serve
 # Keep the model resident: magpie serve --idle-unload 0
 ```
 
-`sync` and `search` load model weights lazily: unchanged hashes, delete-only syncs, and `candidate_ids: []` searches finish without downloading or initializing a model. `setup` warms the model eagerly. `serve` loads on first inference by default and unloads after `--idle-unload` (default `10m`).
+`setup` warms the model eagerly. `embed` and `serve` load weights on first inference. `serve` unloads after `--idle-unload` (default `10m`) unless disabled with `0`.
 
 ## Commands
 
 | Command | Role |
 |---------|------|
 | `magpie setup` | Download/initialize the model; verify it embeds |
-| `magpie sync` | Upsert/delete vectors (JSON I/O) |
-| `magpie search` | Rank by cosine similarity (JSON I/O) |
+| `magpie embed` | One-shot embeddings (JSON I/O, same as `POST /v1/embeddings`) |
 | `magpie serve` | HTTP on `127.0.0.1:8182` |
 | `magpie version` | Print version |
 
-Flags / env (on subcommands): `--model` / `MAGPIE_MODEL`, `--dim` / `MAGPIE_DIM`, `--max-length` / `MAGPIE_MAX_LENGTH`, `--device` / `MAGPIE_DEVICE`, `--cache-dir` / `MAGPIE_CACHE_DIR`, `--db` / `MAGPIE_DB`, `--addr` / `MAGPIE_ADDR`, `--idle-unload` / `MAGPIE_IDLE_UNLOAD` (serve only).
+Flags / env (on subcommands): `--model` / `MAGPIE_MODEL`, `--dim` / `MAGPIE_DIM`, `--max-length` / `MAGPIE_MAX_LENGTH`, `--device` / `MAGPIE_DEVICE`, `--cache-dir` / `MAGPIE_CACHE_DIR`, `--addr` / `MAGPIE_ADDR`, `--idle-unload` / `MAGPIE_IDLE_UNLOAD` (serve only).
 
 ## Models
 
@@ -73,12 +59,10 @@ Custom repos that look like a known family are routed by name heuristics. With `
 
 ## HTTP
 
-- `POST /sync` — same JSON as CLI sync
-- `POST /search` — same JSON as CLI search
-- `POST /v1/embeddings` — OpenAI-compatible embeddings (stateless; no SQLite reads/writes)
 - `GET /health` → `{ "status": "ok", "model", "ready" }` (`ready` is whether weights are loaded; never triggers a load)
+- `POST /v1/embeddings` — OpenAI-compatible embeddings
 
-Blocking embedding runs on `spawn_blocking`; SIGINT/SIGTERM shut the server down cleanly. Large `/v1/embeddings` inputs are embedded in bounded sub-batches (32 texts) to limit peak memory.
+Blocking embedding runs on `spawn_blocking`; SIGINT/SIGTERM shut the server down cleanly. Large inputs are embedded in bounded sub-batches (32 texts) to limit peak memory.
 
 ### Embeddings example
 
@@ -99,54 +83,26 @@ curl -s http://127.0.0.1:8182/v1/embeddings \
   -d '{"input": "search terms", "input_type": "query"}'
 ```
 
-`model` is optional. When omitted or `null`, Magpie uses the model it is serving. When provided, it must exactly match the canonical served id (including the `:dim` suffix when `--dim` is set); short aliases like `embeddinggemma-2` return `404`. The response always reports the served canonical id.
+The CLI mirrors the same JSON:
+
+```bash
+echo '{"input": "search terms", "input_type": "query"}' | magpie embed
+```
+
+`model` is optional. When omitted or `null`, Magpie uses the model it is serving (CLI: the `--model` / `--dim` resolved id). When provided, it must exactly match the canonical served id (including the `:dim` suffix when `--dim` is set); short aliases like `embeddinggemma-2` return `404` (CLI: error). The response always reports the served canonical id.
 
 `input_type` is optional:
 
 | Value | Behavior |
 |-------|----------|
 | omitted / `null` | Embed **verbatim** (`embed_raw`) — no auto-prompts (strict OpenAI clients) |
-| `"query"` | Apply the active model's query prompt (same path as `/search`) |
-| `"document"` | Apply the active model's document prompt (same path as `/sync`) |
+| `"query"` | Apply the active model's query prompt |
+| `"document"` | Apply the active model's document prompt |
 | anything else | `400 Bad Request` |
 
-Symmetric models without query/document prompts treat `"query"` / `"document"` as plain embeds (no artificial prefixes). `/sync` and `/search` still auto-prompt as before.
+Symmetric models without query/document prompts treat `"query"` / `"document"` as plain embeds (no artificial prefixes).
 
 ## JSON protocol
-
-### Sync request → response
-
-```json
-{
-  "namespace": "/abs/path",
-  "full": false,
-  "upsert": [{"id": "...", "hash": "sha256:...", "text": "..."}],
-  "delete_ids": ["..."]
-}
-```
-
-```json
-{"synced": 1, "deleted": 1}
-```
-
-Skips re-embedding when stored `hash` and `model` already match. `full: true` never wipes unmentioned IDs—batch a full rebuild with explicit `upsert` / `delete_ids`.
-
-### Search request → response
-
-```json
-{
-  "namespace": "/abs/path",
-  "query": "search terms",
-  "limit": 30,
-  "candidate_ids": ["id1", "id2"]
-}
-```
-
-```json
-{"items": [{"id": "...", "score": 0.84, "snippet": "..."}]}
-```
-
-Omit `candidate_ids` (or pass `null`) to search the whole namespace. An empty array `[]` returns no hits. `limit` defaults to 30 when omitted or `0`.
 
 ### Embeddings request → response
 
@@ -180,19 +136,17 @@ Omit `candidate_ids` (or pass `null`) to search the whole namespace. An empty ar
 | `MAGPIE_MAX_LENGTH` / `--max-length` | model default (`2048` for EmbeddingGemma 2; `512` for Nomic/BERT/Qwen3-0.6B) |
 | `MAGPIE_DEVICE` / `--device` | `auto` (Metal on macOS when available; else CPU). Use `cpu` to force CPU. |
 | `MAGPIE_CACHE_DIR` / `--cache-dir` | `$XDG_CACHE_HOME/magpie` or `~/.cache/magpie` |
-| `MAGPIE_DB` / `--db` | `$XDG_DATA_HOME/magpie/magpie.db` or `~/.local/share/magpie/magpie.db` |
 | `MAGPIE_ADDR` / `--addr` | `127.0.0.1:8182` |
 | `MAGPIE_IDLE_UNLOAD` / `--idle-unload` | `10m` (`0` disables; also `30s`, `1h`, …) |
 
-Stored model ids include the dim when truncated (e.g. `google/embeddinggemma-2:256`), so changing `--dim` triggers a clean re-embed. Weights land under Magpie's cache via `FASTEMBED_CACHE_DIR`.
+Canonical model ids include the dim when truncated (e.g. `google/embeddinggemma-2:256`). Weights land under Magpie's cache via `FASTEMBED_CACHE_DIR`.
 
 ## Design notes
 
 - Modular registry routes aliases/repos to Candle (or optional ONNX) backends behind an `Embedder` trait.
-- `sync` / `search` use a lazy loader; unused models are never downloaded.
 - `serve` can unload idle weights and reload on the next inference request.
+- `embed` and `POST /v1/embeddings` share the same request/response JSON.
 - CI uses a mock backend (no model download).
-- Vectors are L2-normalized `f32` blobs in SQLite, keyed by `(namespace, id)`.
 - Default builds: no `ort` / `ort-sys` / ONNX Runtime.
 
 ## License

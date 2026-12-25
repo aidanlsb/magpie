@@ -91,13 +91,12 @@ pub struct EmbedParams {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub model: ResolvedModel,
-    /// Identifier stored in SQLite: `repo` or `repo:dim` when truncated.
+    /// Canonical model id: `repo` or `repo:dim` when truncated.
     pub model_id: String,
     pub dim: Option<usize>,
     pub max_length: usize,
     pub device: DevicePref,
     pub cache_dir: PathBuf,
-    pub db_path: PathBuf,
     pub addr: String,
 }
 
@@ -109,7 +108,6 @@ impl Config {
         max_length: Option<usize>,
         device: Option<&str>,
         cache_dir: Option<PathBuf>,
-        db_path: Option<PathBuf>,
         addr: Option<&str>,
     ) -> Result<Self> {
         let model_input = model
@@ -143,10 +141,6 @@ impl Config {
             .or_else(|| env::var_os("MAGPIE_CACHE_DIR").map(PathBuf::from))
             .unwrap_or_else(default_cache_dir);
 
-        let db_path = db_path
-            .or_else(|| env::var_os("MAGPIE_DB").map(PathBuf::from))
-            .unwrap_or_else(|| default_data_dir().join("magpie.db"));
-
         let addr = addr
             .map(str::to_string)
             .or_else(|| env::var("MAGPIE_ADDR").ok())
@@ -164,7 +158,6 @@ impl Config {
             max_length,
             device,
             cache_dir,
-            db_path,
             addr,
         })
     }
@@ -181,14 +174,10 @@ impl Config {
         }
     }
 
-    /// Ensure cache and data parent directories exist.
+    /// Ensure the model cache directory exists.
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(&self.cache_dir)
             .with_context(|| format!("create cache dir {}", self.cache_dir.display()))?;
-        if let Some(parent) = self.db_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create db dir {}", parent.display()))?;
-        }
         Ok(())
     }
 }
@@ -202,15 +191,6 @@ fn default_cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".cache/magpie"))
 }
 
-fn default_data_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("magpie");
-    }
-    home_dir()
-        .map(|h| h.join(".local").join("share").join("magpie"))
-        .unwrap_or_else(|| PathBuf::from(".local/share/magpie"))
-}
-
 fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME").map(PathBuf::from)
 }
@@ -222,7 +202,7 @@ mod tests {
 
     #[test]
     fn default_model_resolves() {
-        let cfg = Config::resolve(None, None, None, None, None, None, None).unwrap();
+        let cfg = Config::resolve(None, None, None, None, None, None).unwrap();
         assert_eq!(cfg.model.repo_id, DEFAULT_MODEL);
         assert_eq!(cfg.model_id, DEFAULT_MODEL);
         assert_eq!(cfg.model.backend, BackendKind::EmbeddingGemma2);
@@ -234,8 +214,7 @@ mod tests {
 
     #[test]
     fn alias_resolves() {
-        let cfg =
-            Config::resolve(Some("embeddinggemma-2"), None, None, None, None, None, None).unwrap();
+        let cfg = Config::resolve(Some("embeddinggemma-2"), None, None, None, None, None).unwrap();
         assert_eq!(cfg.model.repo_id, "google/embeddinggemma-2");
     }
 
@@ -248,7 +227,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .unwrap();
         assert_eq!(cfg.model_id, "google/embeddinggemma-2:256");
@@ -257,47 +235,38 @@ mod tests {
 
     #[test]
     fn rejects_invalid_dim_for_gemma() {
-        let err = Config::resolve(None, Some(64), None, None, None, None, None).unwrap_err();
+        let err = Config::resolve(None, Some(64), None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("dim must be"));
     }
 
     #[test]
     fn rejects_dim_for_nomic() {
-        let err = Config::resolve(
-            Some("nomic-v2-moe"),
-            Some(256),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
+        let err =
+            Config::resolve(Some("nomic-v2-moe"), Some(256), None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("does not support --dim"));
     }
 
     #[test]
     fn rejects_invalid_max_length() {
-        let err = Config::resolve(None, None, Some(0), None, None, None, None).unwrap_err();
+        let err = Config::resolve(None, None, Some(0), None, None, None).unwrap_err();
         assert!(err.to_string().contains("max-length"));
     }
 
     #[test]
     fn device_cpu_parses() {
-        let cfg = Config::resolve(None, None, None, Some("cpu"), None, None, None).unwrap();
+        let cfg = Config::resolve(None, None, None, Some("cpu"), None, None).unwrap();
         assert_eq!(cfg.device, DevicePref::Cpu);
     }
 
     #[test]
     fn unknown_device_errors() {
-        let err = Config::resolve(None, None, None, Some("cuda"), None, None, None).unwrap_err();
+        let err = Config::resolve(None, None, None, Some("cuda"), None, None).unwrap_err();
         assert!(err.to_string().contains("unknown device"));
     }
 
     #[test]
     fn unknown_model_errors() {
-        let err =
-            Config::resolve(Some("NotARealModel"), None, None, None, None, None, None).unwrap_err();
+        let err = Config::resolve(Some("NotARealModel"), None, None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("unknown model"));
     }
 

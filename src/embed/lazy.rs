@@ -273,9 +273,6 @@ mod tests {
 
     use super::*;
     use crate::embed::MockEmbedder;
-    use crate::ops::{run_search, run_sync};
-    use crate::protocol::{SearchRequest, SyncRequest, UpsertItem};
-    use crate::store::VectorStore;
 
     fn counting_lazy(model_id: &str, loads: Arc<AtomicUsize>) -> TestingLazyEmbedder {
         let id = model_id.to_string();
@@ -292,89 +289,6 @@ mod tests {
         assert!(!lazy.is_loaded());
         assert!(lazy.embed_documents(&[]).unwrap().is_empty());
         assert!(lazy.embed_raw(&[]).unwrap().is_empty());
-        assert_eq!(loads.load(Ordering::SeqCst), 0);
-        assert!(!lazy.is_loaded());
-    }
-
-    #[test]
-    fn sync_unchanged_hashes_never_loads() {
-        let store = VectorStore::open_in_memory().unwrap();
-        let seed = MockEmbedder::new("mock", 8);
-        let req = SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "1".into(),
-                hash: "sha256:aaa".into(),
-                text: "hello".into(),
-            }],
-            delete_ids: vec![],
-        };
-        assert_eq!(run_sync(&store, &seed, &req).unwrap().synced, 1);
-
-        let loads = Arc::new(AtomicUsize::new(0));
-        let lazy = counting_lazy("mock", Arc::clone(&loads));
-        let again = run_sync(&store, &lazy, &req).unwrap();
-        assert_eq!(again.synced, 0);
-        assert_eq!(loads.load(Ordering::SeqCst), 0);
-        assert!(!lazy.is_loaded());
-    }
-
-    #[test]
-    fn sync_delete_only_never_loads() {
-        let store = VectorStore::open_in_memory().unwrap();
-        let seed = MockEmbedder::new("mock", 8);
-        run_sync(
-            &store,
-            &seed,
-            &SyncRequest {
-                namespace: "/ns".into(),
-                full: false,
-                upsert: vec![UpsertItem {
-                    id: "1".into(),
-                    hash: "h".into(),
-                    text: "x".into(),
-                }],
-                delete_ids: vec![],
-            },
-        )
-        .unwrap();
-
-        let loads = Arc::new(AtomicUsize::new(0));
-        let lazy = counting_lazy("mock", Arc::clone(&loads));
-        let resp = run_sync(
-            &store,
-            &lazy,
-            &SyncRequest {
-                namespace: "/ns".into(),
-                full: false,
-                upsert: vec![],
-                delete_ids: vec!["1".into()],
-            },
-        )
-        .unwrap();
-        assert_eq!(resp.deleted, 1);
-        assert_eq!(loads.load(Ordering::SeqCst), 0);
-        assert!(!lazy.is_loaded());
-    }
-
-    #[test]
-    fn search_empty_candidates_never_loads() {
-        let store = VectorStore::open_in_memory().unwrap();
-        let loads = Arc::new(AtomicUsize::new(0));
-        let lazy = counting_lazy("mock", Arc::clone(&loads));
-        let resp = run_search(
-            &store,
-            &lazy,
-            &SearchRequest {
-                namespace: "/ns".into(),
-                query: "anything".into(),
-                limit: Some(10),
-                candidate_ids: Some(vec![]),
-            },
-        )
-        .unwrap();
-        assert!(resp.items.is_empty());
         assert_eq!(loads.load(Ordering::SeqCst), 0);
         assert!(!lazy.is_loaded());
     }

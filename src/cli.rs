@@ -3,19 +3,18 @@
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::config::{parse_idle_unload, Config, DEFAULT_ADDR, DEFAULT_IDLE_UNLOAD, DEFAULT_MODEL};
 use crate::embed::{lazy_embedder, Embedder, LazyEmbedder};
-use crate::ops::{run_search, run_sync};
-use crate::protocol::{SearchRequest, SyncRequest};
+use crate::ops::{run_embeddings, validate_embeddings_request, EmbeddingsValidationError};
+use crate::protocol::EmbeddingsRequest;
 use crate::server::{self, AppState};
-use crate::store::VectorStore;
 
-/// Magpie — local semantic search and embedding.
+/// Magpie — local embedding CLI and HTTP server.
 #[derive(Debug, Parser)]
 #[command(name = "magpie", version, about, long_about = None)]
 pub struct Cli {
@@ -43,8 +42,8 @@ pub enum Commands {
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
     },
-    /// Sync embeddings: JSON request on stdin, JSON response on stdout.
-    Sync {
+    /// Embed texts: JSON request on stdin, JSON response on stdout (same shape as `POST /v1/embeddings`).
+    Embed {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
         #[arg(long, env = "MAGPIE_DIM")]
@@ -55,23 +54,6 @@ pub enum Commands {
         device: String,
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
-        #[arg(long, env = "MAGPIE_DB")]
-        db: Option<PathBuf>,
-    },
-    /// Semantic search: JSON request on stdin, JSON response on stdout.
-    Search {
-        #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
-        model: String,
-        #[arg(long, env = "MAGPIE_DIM")]
-        dim: Option<usize>,
-        #[arg(long, env = "MAGPIE_MAX_LENGTH")]
-        max_length: Option<usize>,
-        #[arg(long, env = "MAGPIE_DEVICE", default_value = "auto")]
-        device: String,
-        #[arg(long, env = "MAGPIE_CACHE_DIR")]
-        cache_dir: Option<PathBuf>,
-        #[arg(long, env = "MAGPIE_DB")]
-        db: Option<PathBuf>,
     },
     /// Run the local HTTP server.
     Serve {
@@ -85,8 +67,6 @@ pub enum Commands {
         device: String,
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
-        #[arg(long, env = "MAGPIE_DB")]
-        db: Option<PathBuf>,
         /// Bind address (host:port).
         #[arg(long, env = "MAGPIE_ADDR", default_value = DEFAULT_ADDR)]
         addr: String,
@@ -109,29 +89,19 @@ pub fn run(cli: Cli) -> Result<()> {
             device,
             cache_dir,
         } => cmd_setup(&model, dim, max_length, &device, cache_dir),
-        Commands::Sync {
+        Commands::Embed {
             model,
             dim,
             max_length,
             device,
             cache_dir,
-            db,
-        } => cmd_sync(&model, dim, max_length, &device, cache_dir, db),
-        Commands::Search {
-            model,
-            dim,
-            max_length,
-            device,
-            cache_dir,
-            db,
-        } => cmd_search(&model, dim, max_length, &device, cache_dir, db),
+        } => cmd_embed(&model, dim, max_length, &device, cache_dir),
         Commands::Serve {
             model,
             dim,
             max_length,
             device,
             cache_dir,
-            db,
             addr,
             idle_unload,
         } => {
@@ -142,7 +112,6 @@ pub fn run(cli: Cli) -> Result<()> {
                 max_length,
                 &device,
                 cache_dir,
-                db,
                 &addr,
                 &idle_unload,
             ))
@@ -161,15 +130,7 @@ fn cmd_setup(
     device: &str,
     cache_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let cfg = Config::resolve(
-        Some(model),
-        dim,
-        max_length,
-        Some(device),
-        cache_dir,
-        None,
-        None,
-    )?;
+    let cfg = Config::resolve(Some(model), dim, max_length, Some(device), cache_dir, None)?;
     cfg.ensure_dirs()?;
     eprintln!(
         "magpie setup: model={} backend={:?} dim={:?} max_length={} device={:?} cache={}",
@@ -188,58 +149,26 @@ fn cmd_setup(
     Ok(())
 }
 
-fn cmd_sync(
+fn cmd_embed(
     model: &str,
     dim: Option<usize>,
     max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
-    db: Option<PathBuf>,
 ) -> Result<()> {
-    let cfg = Config::resolve(
-        Some(model),
-        dim,
-        max_length,
-        Some(device),
-        cache_dir,
-        db,
-        None,
-    )?;
+    let cfg = Config::resolve(Some(model), dim, max_length, Some(device), cache_dir, None)?;
     cfg.ensure_dirs()?;
-    let req: SyncRequest = read_json_stdin().context("parse sync request JSON")?;
-    // Lazy: unchanged hashes / delete-only syncs never download weights.
+    let req: EmbeddingsRequest = read_json_stdin().context("parse embeddings request JSON")?;
+    let validated = validate_embeddings_request(&cfg.model_id, &req).map_err(cli_validation_err)?;
     let embedder = lazy_embedder(cfg.embed_params());
-    let store = VectorStore::open(&cfg.db_path)?;
-    let resp = run_sync(&store, &embedder, &req)?;
+    let resp = run_embeddings(&embedder, &validated.texts, validated.input_type)?;
     write_json_stdout(&resp)?;
     Ok(())
 }
 
-fn cmd_search(
-    model: &str,
-    dim: Option<usize>,
-    max_length: Option<usize>,
-    device: &str,
-    cache_dir: Option<PathBuf>,
-    db: Option<PathBuf>,
-) -> Result<()> {
-    let cfg = Config::resolve(
-        Some(model),
-        dim,
-        max_length,
-        Some(device),
-        cache_dir,
-        db,
-        None,
-    )?;
-    cfg.ensure_dirs()?;
-    let req: SearchRequest = read_json_stdin().context("parse search request JSON")?;
-    // Lazy: empty candidate_ids returns immediately without loading.
-    let embedder = lazy_embedder(cfg.embed_params());
-    let store = VectorStore::open(&cfg.db_path)?;
-    let resp = run_search(&store, &embedder, &req)?;
-    write_json_stdout(&resp)?;
-    Ok(())
+fn cli_validation_err(err: EmbeddingsValidationError) -> anyhow::Error {
+    // Mirror HTTP semantics: model mismatch ~404, other validation ~400.
+    anyhow::Error::msg(err.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -249,7 +178,6 @@ async fn cmd_serve(
     max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
-    db: Option<PathBuf>,
     addr: &str,
     idle_unload: &str,
 ) -> Result<()> {
@@ -259,7 +187,6 @@ async fn cmd_serve(
         max_length,
         Some(device),
         cache_dir,
-        db,
         Some(addr),
     )?;
     cfg.ensure_dirs()?;
@@ -268,10 +195,9 @@ async fn cmd_serve(
     let idle_enabled = !idle.is_zero();
 
     eprintln!(
-        "magpie serve: model={} backend={:?} db={} addr={} idle_unload={}",
+        "magpie serve: model={} backend={:?} addr={} idle_unload={}",
         cfg.model_id,
         cfg.model.backend,
-        cfg.db_path.display(),
         cfg.addr,
         if idle_enabled {
             idle_unload
@@ -282,18 +208,15 @@ async fn cmd_serve(
 
     let embedder = LazyEmbedder::new(cfg.embed_params());
     if idle_enabled {
-        eprintln!("model loads lazily on first /v1/embeddings, /sync, or /search");
+        eprintln!("model loads lazily on first /v1/embeddings request");
     } else {
         eprintln!("loading embedding model…");
         embedder.warm()?;
     }
     let model_id = embedder.model_id().to_string();
-    // Store is opened for /sync and /search; /v1/embeddings never touches it.
-    let store = VectorStore::open(&cfg.db_path)?;
 
     let state = Arc::new(AppState {
         embedder: Arc::new(embedder),
-        store: Mutex::new(store),
         model: model_id,
     });
 
@@ -319,40 +242,73 @@ fn write_json_stdout<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
+/// One-shot embed path shared by CLI tests (same validation + response as `magpie embed`).
+pub fn embed_once(
+    served_model: &str,
+    embedder: &dyn Embedder,
+    req: &EmbeddingsRequest,
+) -> Result<crate::protocol::EmbeddingsResponse> {
+    let validated = validate_embeddings_request(served_model, req).map_err(cli_validation_err)?;
+    run_embeddings(embedder, &validated.texts, validated.input_type)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::embed::MockEmbedder;
-    use crate::protocol::{SearchRequest, SyncRequest};
+    use crate::protocol::EmbeddingInput;
 
     #[test]
-    fn json_sync_search_pipeline() {
+    fn embed_cli_json_roundtrip() {
         let embedder = MockEmbedder::new("mock", 8);
-        let store = VectorStore::open_in_memory().unwrap();
-        let sync: SyncRequest = serde_json::from_str(
+        let req: EmbeddingsRequest = serde_json::from_str(
             r#"{
-                "namespace": "/abs/path",
-                "full": false,
-                "upsert": [{"id": "doc1", "hash": "sha256:abc", "text": "hello embedding"}],
-                "delete_ids": []
+                "input": ["hello", "world"],
+                "input_type": "document"
             }"#,
         )
         .unwrap();
-        let sync_resp = run_sync(&store, &embedder, &sync).unwrap();
-        let sync_out = serde_json::to_string(&sync_resp).unwrap();
-        assert!(sync_out.contains("\"synced\":1"));
+        let resp = embed_once("mock", &embedder, &req).unwrap();
+        let out = serde_json::to_string(&resp).unwrap();
+        assert!(out.contains("\"object\":\"list\""));
+        assert!(out.contains("\"model\":\"mock\""));
+        assert_eq!(resp.data.len(), 2);
+        assert_eq!(resp.data[0].index, 0);
+        assert_eq!(resp.data[1].index, 1);
+    }
 
-        let search: SearchRequest = serde_json::from_str(
-            r#"{
-                "namespace": "/abs/path",
-                "query": "embedding",
-                "limit": 30,
-                "candidate_ids": ["doc1"]
-            }"#,
-        )
-        .unwrap();
-        let search_resp = run_search(&store, &embedder, &search).unwrap();
-        assert_eq!(search_resp.items.len(), 1);
-        assert_eq!(search_resp.items[0].id, "doc1");
+    #[test]
+    fn embed_cli_model_mismatch() {
+        let embedder = MockEmbedder::new("mock", 8);
+        let req = EmbeddingsRequest {
+            model: Some("embeddinggemma-2".into()),
+            input: EmbeddingInput::Text("hi".into()),
+            encoding_format: None,
+            input_type: None,
+        };
+        let err = embed_once("mock", &embedder, &req).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn embed_cli_input_type_query() {
+        let embedder = MockEmbedder::new("mock", 8);
+        let req = EmbeddingsRequest {
+            model: Some("mock".into()),
+            input: EmbeddingInput::Texts(vec!["q".into()]),
+            encoding_format: Some("float".into()),
+            input_type: Some("query".into()),
+        };
+        let resp = embed_once("mock", &embedder, &req).unwrap();
+        assert_eq!(resp.data.len(), 1);
+        assert!(!resp.data[0].embedding.is_empty());
+    }
+
+    #[test]
+    fn parse_idle_unload_default() {
+        assert_eq!(
+            parse_idle_unload(DEFAULT_IDLE_UNLOAD).unwrap(),
+            std::time::Duration::from_secs(600)
+        );
     }
 }
