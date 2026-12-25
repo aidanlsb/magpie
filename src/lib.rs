@@ -1,4 +1,4 @@
-//! Magpie: local semantic search and embedding CLI / HTTP server.
+//! Magpie: stateless local embedding CLI / HTTP server.
 
 pub mod cli;
 pub mod config;
@@ -6,7 +6,6 @@ pub mod embed;
 pub mod ops;
 pub mod protocol;
 pub mod server;
-pub mod store;
 
 pub use config::{
     parse_idle_unload, Config, DevicePref, EmbedParams, DEFAULT_ADDR, DEFAULT_IDLE_UNLOAD,
@@ -17,10 +16,10 @@ pub use embed::{
     CandleEmbedder, Embedder, LazyEmbedder, MockEmbedder, PromptStyle, ResolvedModel,
     EMBED_SUB_BATCH_SIZE,
 };
-pub use ops::{run_embeddings, run_search, run_sync};
+pub use ops::{
+    run_embeddings, validate_embeddings_request, EmbeddingsValidationError, ValidatedEmbeddings,
+};
 pub use protocol::{
     EmbeddingData, EmbeddingInput, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse,
-    SearchItem, SearchRequest, SearchResponse, SyncRequest, SyncResponse, UpsertItem,
-    DEFAULT_SEARCH_LIMIT,
+    HealthResponse,
 };
-pub use store::VectorStore;

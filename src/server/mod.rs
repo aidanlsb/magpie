@@ -1,7 +1,7 @@
 //! Local HTTP server (`magpie serve`).
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -13,19 +13,12 @@ use axum::{Json, Router};
 use tracing::info;
 
 use crate::embed::Embedder;
-use crate::ops::{
-    run_embeddings, run_search, run_sync, validate_embeddings_request, EmbeddingsValidationError,
-};
-use crate::protocol::{
-    EmbeddingsRequest, EmbeddingsResponse, HealthResponse, SearchRequest, SearchResponse,
-    SyncRequest, SyncResponse,
-};
-use crate::store::VectorStore;
+use crate::ops::{run_embeddings, validate_embeddings_request, EmbeddingsValidationError};
+use crate::protocol::{EmbeddingsRequest, EmbeddingsResponse, HealthResponse};
 
 /// Shared application state for the HTTP server.
 pub struct AppState {
     pub embedder: Arc<dyn Embedder>,
-    pub store: Mutex<VectorStore>,
     /// Canonical served model id (including `:dim` when truncated).
     pub model: String,
 }
@@ -34,8 +27,6 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/sync", post(sync_handler))
-        .route("/search", post(search_handler))
         .route("/v1/embeddings", post(embeddings_handler))
         .with_state(state)
 }
@@ -111,42 +102,6 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     })
 }
 
-async fn sync_handler(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<SyncRequest>,
-) -> Result<Json<SyncResponse>, ApiError> {
-    let resp = tokio::task::spawn_blocking(move || {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-        run_sync(&store, state.embedder.as_ref(), &req)
-    })
-    .await
-    .map_err(|e| ApiError::internal(anyhow::anyhow!("sync task join error: {e}")))?
-    .map_err(ApiError::from_embed_or_internal)?;
-
-    Ok(Json(resp))
-}
-
-async fn search_handler(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<SearchRequest>,
-) -> Result<Json<SearchResponse>, ApiError> {
-    let resp = tokio::task::spawn_blocking(move || {
-        let store = state
-            .store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-        run_search(&store, state.embedder.as_ref(), &req)
-    })
-    .await
-    .map_err(|e| ApiError::internal(anyhow::anyhow!("search task join error: {e}")))?
-    .map_err(ApiError::from_embed_or_internal)?;
-
-    Ok(Json(resp))
-}
-
 async fn embeddings_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EmbeddingsRequest>,
@@ -154,7 +109,6 @@ async fn embeddings_handler(
     let validated = validate_embeddings_request(&state.model, &req).map_err(ApiError::from)?;
 
     let resp = tokio::task::spawn_blocking(move || {
-        // Stateless: embeddings never touch the SQLite store.
         run_embeddings(
             state.embedder.as_ref(),
             &validated.texts,
@@ -240,7 +194,7 @@ mod tests {
     use crate::embed::{
         embed_in_batches, Embedder, LazyEmbedder, MockEmbedder, EMBED_SUB_BATCH_SIZE,
     };
-    use crate::protocol::{EmbeddingInput, SyncRequest, UpsertItem};
+    use crate::protocol::EmbeddingInput;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
@@ -250,11 +204,9 @@ mod tests {
 
     fn test_state() -> Arc<AppState> {
         let embedder: Arc<dyn Embedder> = Arc::new(MockEmbedder::new("mock", 8));
-        let store = VectorStore::open_in_memory().unwrap();
         Arc::new(AppState {
             model: embedder.model_id().to_string(),
             embedder,
-            store: Mutex::new(store),
         })
     }
 
@@ -262,7 +214,6 @@ mod tests {
         Arc::new(AppState {
             model: model.to_string(),
             embedder,
-            store: Mutex::new(VectorStore::open_in_memory().unwrap()),
         })
     }
 
@@ -339,8 +290,6 @@ mod tests {
                     anyhow::bail!("tokenizer rejected input");
                 }
             }
-            // Mimic production sub-batching at the leaf so tests can assert sizes
-            // when calling embed_raw directly; `/v1/embeddings` also batches above.
             Ok(texts.iter().map(|t| self.embed_one(t)).collect())
         }
     }
@@ -371,58 +320,6 @@ mod tests {
         assert_eq!(json["model"], "google/embeddinggemma-2:256");
         assert_eq!(json["ready"], false);
         assert_eq!(loads.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn sync_and_search_roundtrip() {
-        let state = test_state();
-        let app = router(Arc::clone(&state));
-
-        let sync_req = SyncRequest {
-            namespace: "/proj".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "a".into(),
-                hash: "h".into(),
-                text: "semantic search rust".into(),
-            }],
-            delete_ids: vec![],
-        };
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&sync_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let sync_json = body_json(res).await;
-        assert_eq!(sync_json["synced"], 1);
-
-        let app = router(state);
-        let search_body = serde_json::json!({
-            "namespace": "/proj",
-            "query": "rust search",
-            "limit": 5
-        });
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/search")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&search_body).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let search_json = body_json(res).await;
-        assert_eq!(search_json["items"][0]["id"], "a");
     }
 
     #[tokio::test]
@@ -489,7 +386,6 @@ mod tests {
             "google/embeddinggemma-2:256",
         );
         let app = router(state);
-        // Caller-supplied Gemma-style prefix must be passed through unchanged.
         let input = "title: none | text: my document";
         let body = serde_json::json!({
             "model": "google/embeddinggemma-2:256",
@@ -509,34 +405,6 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(*rec.calls.lock().unwrap(), vec!["raw"]);
         assert_eq!(rec.texts_seen.lock().unwrap()[0], vec![input.to_string()]);
-        // Sync still uses the document path (auto-prompting unchanged).
-        let app = router(state_with(
-            Arc::clone(&rec) as Arc<dyn Embedder>,
-            "google/embeddinggemma-2:256",
-        ));
-        let sync_req = SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "1".into(),
-                hash: "h".into(),
-                text: "doc text".into(),
-            }],
-            delete_ids: vec![],
-        };
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/sync")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&sync_req).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert!(rec.calls.lock().unwrap().contains(&"documents"));
     }
 
     #[tokio::test]
@@ -821,38 +689,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn embeddings_stateless_no_store_writes() {
-        let store = VectorStore::open_in_memory().unwrap();
-        assert_eq!(store.count("/any").unwrap(), 0);
-        let state = Arc::new(AppState {
-            model: "mock".into(),
-            embedder: Arc::new(MockEmbedder::new("mock", 8)),
-            store: Mutex::new(store),
-        });
-        let app = router(Arc::clone(&state));
-        let body = serde_json::json!({
-            "model": "mock",
-            "input": ["a", "b", "c"]
-        });
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/embeddings")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let store = state.store.lock().unwrap();
-        assert_eq!(store.count("/any").unwrap(), 0);
-        // No namespaces created either.
-        assert_eq!(store.count("").unwrap(), 0);
-    }
-
-    #[tokio::test]
     async fn embeddings_sub_batches_large_input() {
         let rec = Arc::new(RecordingEmbedder::new("mock"));
         let state = state_with(Arc::clone(&rec) as Arc<dyn Embedder>, "mock");
@@ -895,8 +731,6 @@ mod tests {
             loads2.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(MockEmbedder::new("mock", 8)) as Box<dyn Embedder>)
         });
-        // Expose testing helpers via Arc before erasure — keep concrete for unload.
-        // Use TestingLazyEmbedder through Embedder trait for HTTP; unload via trait.
         let lazy = Arc::new(lazy);
         let state = state_with(Arc::clone(&lazy) as Arc<dyn Embedder>, "mock");
 

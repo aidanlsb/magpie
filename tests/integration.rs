@@ -1,15 +1,15 @@
-//! End-to-end sync/search with the mock embedder (no model download).
+//! End-to-end embeddings with the mock embedder (no model download).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use magpie::embed::{Embedder, MockEmbedder};
-use magpie::ops::{run_search, run_sync};
-use magpie::protocol::{SearchRequest, SyncRequest, UpsertItem};
+use magpie::cli::embed_once;
+use magpie::embed::{Embedder, MockEmbedder, EMBED_SUB_BATCH_SIZE};
+use magpie::ops::run_embeddings;
+use magpie::protocol::{EmbeddingInput, EmbeddingInputType, EmbeddingsRequest};
 use magpie::server::{router, AppState};
-use magpie::store::VectorStore;
 use tower::ServiceExt;
 
 fn mock() -> MockEmbedder {
@@ -17,89 +17,69 @@ fn mock() -> MockEmbedder {
 }
 
 #[test]
-fn batched_full_sync_preserves_unmentioned_ids() {
-    let store = VectorStore::open_in_memory().unwrap();
+fn cli_embed_matches_http_shape() {
     let embedder = mock();
-
-    let batch1 = SyncRequest {
-        namespace: "/repo".into(),
-        full: true,
-        upsert: vec![
-            UpsertItem {
-                id: "a".into(),
-                hash: "1".into(),
-                text: "alpha".into(),
-            },
-            UpsertItem {
-                id: "b".into(),
-                hash: "2".into(),
-                text: "beta".into(),
-            },
-        ],
-        delete_ids: vec![],
+    let req = EmbeddingsRequest {
+        model: Some("integration-mock".into()),
+        input: EmbeddingInput::Texts(vec!["alpha".into(), "beta".into()]),
+        encoding_format: Some("float".into()),
+        input_type: Some("document".into()),
     };
-    run_sync(&store, &embedder, &batch1).unwrap();
-
-    let batch2 = SyncRequest {
-        namespace: "/repo".into(),
-        full: true,
-        upsert: vec![UpsertItem {
-            id: "c".into(),
-            hash: "3".into(),
-            text: "gamma".into(),
-        }],
-        delete_ids: vec!["b".into()],
-    };
-    let resp = run_sync(&store, &embedder, &batch2).unwrap();
-    assert_eq!(resp.synced, 1);
-    assert_eq!(resp.deleted, 1);
-    assert_eq!(store.count("/repo").unwrap(), 2);
-    assert!(store.get_meta("/repo", "a").unwrap().is_some());
-    assert!(store.get_meta("/repo", "b").unwrap().is_none());
-    assert!(store.get_meta("/repo", "c").unwrap().is_some());
+    let resp = embed_once("integration-mock", &embedder, &req).unwrap();
+    assert_eq!(resp.object, "list");
+    assert_eq!(resp.model, "integration-mock");
+    assert_eq!(resp.data.len(), 2);
+    assert_eq!(resp.data[0].index, 0);
+    assert_eq!(resp.data[1].index, 1);
+    assert!(!resp.data[0].embedding.is_empty());
 }
 
 #[test]
-fn search_empty_candidates_returns_empty() {
-    let store = VectorStore::open_in_memory().unwrap();
+fn cli_embed_model_mismatch() {
     let embedder = mock();
-    run_sync(
-        &store,
-        &embedder,
-        &SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "x".into(),
-                hash: "h".into(),
-                text: "text".into(),
-            }],
-            delete_ids: vec![],
-        },
-    )
-    .unwrap();
+    let req = EmbeddingsRequest {
+        model: Some("other-model".into()),
+        input: EmbeddingInput::Text("x".into()),
+        encoding_format: None,
+        input_type: None,
+    };
+    let err = embed_once("integration-mock", &embedder, &req).unwrap_err();
+    assert!(err.to_string().contains("not found"));
+}
 
-    let resp = run_search(
-        &store,
-        &embedder,
-        &SearchRequest {
-            namespace: "/ns".into(),
-            query: "text".into(),
-            limit: Some(10),
-            candidate_ids: Some(vec![]),
-        },
-    )
-    .unwrap();
-    assert!(resp.items.is_empty());
+#[test]
+fn cli_embed_input_types() {
+    let embedder = mock();
+    for input_type in [None, Some("query"), Some("document")] {
+        let req = EmbeddingsRequest {
+            model: None,
+            input: EmbeddingInput::Text("hello".into()),
+            encoding_format: None,
+            input_type: input_type.map(str::to_string),
+        };
+        let resp = embed_once("integration-mock", &embedder, &req).unwrap();
+        assert_eq!(resp.data.len(), 1);
+    }
+}
+
+#[test]
+fn embeddings_sub_batch_preserves_order() {
+    let embedder = mock();
+    let n = EMBED_SUB_BATCH_SIZE + 3;
+    let texts: Vec<String> = (0..n).map(|i| format!("item-{i}")).collect();
+    let resp = run_embeddings(&embedder, &texts, EmbeddingInputType::Raw).unwrap();
+    assert_eq!(resp.data.len(), n);
+    for (i, row) in resp.data.iter().enumerate() {
+        assert_eq!(row.index, i);
+    }
 }
 
 #[tokio::test]
-async fn http_health_sync_search() {
+async fn http_health_and_embeddings() {
     let embedder: Arc<dyn Embedder> = Arc::new(mock());
     let state = Arc::new(AppState {
         model: embedder.model_id().to_string(),
         embedder,
-        store: Mutex::new(VectorStore::open_in_memory().unwrap()),
     });
 
     let app = router(Arc::clone(&state));
@@ -113,67 +93,16 @@ async fn http_health_sync_search() {
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
-
-    let app = router(Arc::clone(&state));
-    let sync_body = serde_json::json!({
-        "namespace": "/http",
-        "upsert": [{"id": "1", "hash": "h", "text": "vectors in sqlite"}],
-        "delete_ids": []
-    });
-    let sync_res = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/sync")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&sync_body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sync_res.status(), StatusCode::OK);
-    let sync_json: serde_json::Value =
-        serde_json::from_slice(&sync_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(sync_json["synced"], 1);
-
-    let app = router(state);
-    let search_body = serde_json::json!({
-        "namespace": "/http",
-        "query": "sqlite vectors",
-        "limit": 5
-    });
-    let search_res = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/search")
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&search_body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(search_res.status(), StatusCode::OK);
-    let search_json: serde_json::Value =
-        serde_json::from_slice(&search_res.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
-    assert_eq!(search_json["items"][0]["id"], "1");
-}
-
-#[tokio::test]
-async fn http_v1_embeddings() {
-    let embedder: Arc<dyn Embedder> =
-        Arc::new(MockEmbedder::new("google/embeddinggemma-2:256", 16));
-    let state = Arc::new(AppState {
-        model: "google/embeddinggemma-2:256".into(),
-        embedder,
-        store: Mutex::new(VectorStore::open_in_memory().unwrap()),
-    });
+    let health_json: serde_json::Value =
+        serde_json::from_slice(&health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["model"], "integration-mock");
 
     let app = router(Arc::clone(&state));
     let body = serde_json::json!({
-        "model": "google/embeddinggemma-2:256",
-        "input": ["one", "two"]
+        "model": "integration-mock",
+        "input": ["one", "two"],
+        "input_type": "query"
     });
     let res = app
         .oneshot(
@@ -190,7 +119,7 @@ async fn http_v1_embeddings() {
     let json: serde_json::Value =
         serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(json["object"], "list");
-    assert_eq!(json["model"], "google/embeddinggemma-2:256");
+    assert_eq!(json["model"], "integration-mock");
     assert_eq!(json["data"].as_array().unwrap().len(), 2);
 
     // Alias must not match the canonical served id.
@@ -211,4 +140,28 @@ async fn http_v1_embeddings() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn http_sync_and_search_removed() {
+    let embedder: Arc<dyn Embedder> = Arc::new(mock());
+    let state = Arc::new(AppState {
+        model: embedder.model_id().to_string(),
+        embedder,
+    });
+    for path in ["/sync", "/search"] {
+        let app = router(Arc::clone(&state));
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
 }

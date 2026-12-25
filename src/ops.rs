@@ -1,120 +1,14 @@
-//! Sync, search, and embeddings orchestration shared by CLI and HTTP.
+//! Embeddings orchestration shared by CLI and HTTP.
 
 use anyhow::Result;
 
 use crate::embed::{embed_in_batches, Embedder, EMBED_SUB_BATCH_SIZE};
-use crate::protocol::{
-    EmbeddingData, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse, SearchItem,
-    SearchRequest, SearchResponse, SyncRequest, SyncResponse,
-};
-use crate::store::{cosine_similarity, truncate_snippet, VectorStore};
-
-const SNIPPET_MAX_CHARS: usize = 240;
-
-/// Apply a sync request: delete_ids then upsert (skipping unchanged hash+model).
-pub fn run_sync(
-    store: &VectorStore,
-    embedder: &dyn Embedder,
-    req: &SyncRequest,
-) -> Result<SyncResponse> {
-    let mut deleted = 0usize;
-    for id in &req.delete_ids {
-        if store.delete(&req.namespace, id)? {
-            deleted += 1;
-        }
-    }
-
-    let model = embedder.model_id();
-    let mut to_embed: Vec<(usize, &str)> = Vec::new();
-
-    for (i, item) in req.upsert.iter().enumerate() {
-        if let Some(meta) = store.get_meta(&req.namespace, &item.id)? {
-            if meta.hash == item.hash && meta.model == model {
-                continue;
-            }
-        }
-        to_embed.push((i, item.text.as_str()));
-    }
-
-    let mut synced = 0usize;
-    if !to_embed.is_empty() {
-        let texts: Vec<&str> = to_embed.iter().map(|(_, t)| *t).collect();
-        let vectors = embedder.embed_documents(&texts)?;
-        if vectors.len() != texts.len() {
-            anyhow::bail!(
-                "embedder returned {} vectors for {} texts",
-                vectors.len(),
-                texts.len()
-            );
-        }
-        for ((idx, _), vector) in to_embed.into_iter().zip(vectors) {
-            let item = &req.upsert[idx];
-            let snippet = truncate_snippet(&item.text, SNIPPET_MAX_CHARS);
-            store.upsert(
-                &req.namespace,
-                &item.id,
-                &item.hash,
-                model,
-                Some(&snippet),
-                &vector,
-            )?;
-            synced += 1;
-        }
-    }
-
-    // `full` is intentionally ignored for namespace wiping: callers may split
-    // a full rebuild across many batches and rely on explicit delete_ids.
-    let _ = req.full;
-
-    Ok(SyncResponse { synced, deleted })
-}
-
-/// Run a semantic search against a namespace.
-pub fn run_search(
-    store: &VectorStore,
-    embedder: &dyn Embedder,
-    req: &SearchRequest,
-) -> Result<SearchResponse> {
-    let limit = req.effective_limit();
-    if limit == 0 {
-        return Ok(SearchResponse { items: Vec::new() });
-    }
-
-    if let Some(ids) = req.candidate_ids.as_ref() {
-        if ids.is_empty() {
-            return Ok(SearchResponse { items: Vec::new() });
-        }
-    }
-
-    let query_vec = embedder.embed_query(&req.query)?;
-    let candidates = store.load_vectors(&req.namespace, req.candidate_ids.as_deref())?;
-
-    let mut scored: Vec<SearchItem> = candidates
-        .into_iter()
-        .map(|c| {
-            let score = cosine_similarity(&query_vec, &c.embedding);
-            SearchItem {
-                id: c.id,
-                score,
-                snippet: c.snippet,
-            }
-        })
-        .collect();
-
-    scored.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    scored.truncate(limit);
-
-    Ok(SearchResponse { items: scored })
-}
+use crate::protocol::{EmbeddingData, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse};
 
 /// OpenAI-compatible embeddings in bounded sub-batches.
 ///
-/// Stateless — does not touch the vector store. Caller must already have
-/// validated `model`, `encoding_format`, and `input_type`.
+/// Stateless — caller must already have validated `model`, `encoding_format`,
+/// and `input_type`.
 pub fn run_embeddings(
     embedder: &dyn Embedder,
     texts: &[String],
@@ -129,7 +23,7 @@ pub fn run_embeddings(
             embedder.embed_documents(chunk)
         })?,
         EmbeddingInputType::Query => {
-            // Same query path as `/search` (one text at a time).
+            // One text at a time (query path is single-string).
             let mut out = Vec::with_capacity(refs.len());
             for text in &refs {
                 out.push(embedder.embed_query(text)?);
@@ -153,7 +47,8 @@ pub fn run_embeddings(
     })
 }
 
-/// Validated `/v1/embeddings` payload ready for [`run_embeddings`].
+/// Validated embeddings payload ready for [`run_embeddings`].
+#[derive(Debug)]
 pub struct ValidatedEmbeddings {
     pub texts: Vec<String>,
     pub input_type: EmbeddingInputType,
@@ -201,7 +96,7 @@ pub fn validate_embeddings_request(
     Ok(ValidatedEmbeddings { texts, input_type })
 }
 
-/// Client-facing validation failure for `/v1/embeddings`.
+/// Client-facing validation failure for embeddings requests.
 #[derive(Debug)]
 pub enum EmbeddingsValidationError {
     BadRequest(String),
@@ -224,175 +119,148 @@ impl std::error::Error for EmbeddingsValidationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::MockEmbedder;
-    use crate::protocol::UpsertItem;
+    use crate::embed::{MockEmbedder, EMBED_SUB_BATCH_SIZE};
+    use crate::protocol::EmbeddingInput;
+    use std::sync::Mutex;
 
-    fn setup() -> (VectorStore, MockEmbedder) {
-        (
-            VectorStore::open_in_memory().unwrap(),
-            MockEmbedder::new("mock-v1", 16),
-        )
+    struct RecordingEmbedder {
+        model_id: String,
+        dims: usize,
+        calls: Mutex<Vec<&'static str>>,
+        chunk_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl RecordingEmbedder {
+        fn new(model_id: &str) -> Self {
+            Self {
+                model_id: model_id.into(),
+                dims: 4,
+                calls: Mutex::new(Vec::new()),
+                chunk_sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn embed_one(&self, text: &str) -> Vec<f32> {
+            MockEmbedder::new(&self.model_id, self.dims)
+                .embed_raw(&[text])
+                .unwrap()
+                .pop()
+                .unwrap()
+        }
+    }
+
+    impl Embedder for RecordingEmbedder {
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+
+        fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.calls.lock().unwrap().push("documents");
+            self.chunk_sizes.lock().unwrap().push(texts.len());
+            Ok(texts.iter().map(|t| self.embed_one(t)).collect())
+        }
+
+        fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+            self.calls.lock().unwrap().push("query");
+            Ok(self.embed_one(text))
+        }
+
+        fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.calls.lock().unwrap().push("raw");
+            self.chunk_sizes.lock().unwrap().push(texts.len());
+            Ok(texts.iter().map(|t| self.embed_one(t)).collect())
+        }
     }
 
     #[test]
-    fn sync_skips_matching_hash_and_model() {
-        let (store, embedder) = setup();
-        let req = SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "1".into(),
-                hash: "sha256:aaa".into(),
-                text: "hello world".into(),
-            }],
-            delete_ids: vec![],
+    fn validate_omitted_model_and_raw_input_type() {
+        let req = EmbeddingsRequest {
+            model: None,
+            input: EmbeddingInput::Text("hi".into()),
+            encoding_format: None,
+            input_type: None,
         };
-        let r1 = run_sync(&store, &embedder, &req).unwrap();
-        assert_eq!(r1.synced, 1);
-        let r2 = run_sync(&store, &embedder, &req).unwrap();
-        assert_eq!(r2.synced, 0);
-        assert_eq!(store.count("/ns").unwrap(), 1);
+        let v = validate_embeddings_request("served", &req).unwrap();
+        assert_eq!(v.texts, vec!["hi"]);
+        assert_eq!(v.input_type, EmbeddingInputType::Raw);
     }
 
     #[test]
-    fn sync_reembeds_on_hash_or_model_change() {
-        let (store, embedder) = setup();
-        let mut req = SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![UpsertItem {
-                id: "1".into(),
-                hash: "sha256:aaa".into(),
-                text: "hello".into(),
-            }],
-            delete_ids: vec![],
+    fn validate_model_mismatch() {
+        let req = EmbeddingsRequest {
+            model: Some("other".into()),
+            input: EmbeddingInput::Text("hi".into()),
+            encoding_format: None,
+            input_type: None,
         };
-        assert_eq!(run_sync(&store, &embedder, &req).unwrap().synced, 1);
-
-        req.upsert[0].hash = "sha256:bbb".into();
-        req.upsert[0].text = "hello changed".into();
-        assert_eq!(run_sync(&store, &embedder, &req).unwrap().synced, 1);
-
-        let other = MockEmbedder::new("mock-v2", 16);
-        req.upsert[0].hash = "sha256:bbb".into();
-        assert_eq!(run_sync(&store, &other, &req).unwrap().synced, 1);
+        let err = validate_embeddings_request("served", &req).unwrap_err();
+        assert!(matches!(
+            err,
+            EmbeddingsValidationError::ModelNotFound { .. }
+        ));
     }
 
     #[test]
-    fn full_true_does_not_wipe_unmentioned() {
-        let (store, embedder) = setup();
-        let first = SyncRequest {
-            namespace: "/ns".into(),
-            full: true,
-            upsert: vec![
-                UpsertItem {
-                    id: "keep".into(),
-                    hash: "h1".into(),
-                    text: "keep me".into(),
-                },
-                UpsertItem {
-                    id: "later".into(),
-                    hash: "h2".into(),
-                    text: "delete me later".into(),
-                },
-            ],
-            delete_ids: vec![],
+    fn validate_input_types() {
+        for (value, expected) in [
+            ("query", EmbeddingInputType::Query),
+            ("document", EmbeddingInputType::Document),
+        ] {
+            let req = EmbeddingsRequest {
+                model: None,
+                input: EmbeddingInput::Texts(vec!["a".into()]),
+                encoding_format: Some("float".into()),
+                input_type: Some(value.into()),
+            };
+            let v = validate_embeddings_request("m", &req).unwrap();
+            assert_eq!(v.input_type, expected);
+        }
+        let bad = EmbeddingsRequest {
+            model: None,
+            input: EmbeddingInput::Text("x".into()),
+            encoding_format: None,
+            input_type: Some("passage".into()),
         };
-        run_sync(&store, &embedder, &first).unwrap();
-
-        let batch = SyncRequest {
-            namespace: "/ns".into(),
-            full: true,
-            upsert: vec![UpsertItem {
-                id: "keep".into(),
-                hash: "h1".into(),
-                text: "keep me".into(),
-            }],
-            delete_ids: vec![],
-        };
-        run_sync(&store, &embedder, &batch).unwrap();
-        assert_eq!(store.count("/ns").unwrap(), 2);
-
-        let delete = SyncRequest {
-            namespace: "/ns".into(),
-            full: true,
-            upsert: vec![],
-            delete_ids: vec!["later".into()],
-        };
-        let resp = run_sync(&store, &embedder, &delete).unwrap();
-        assert_eq!(resp.deleted, 1);
-        assert_eq!(store.count("/ns").unwrap(), 1);
+        assert!(matches!(
+            validate_embeddings_request("m", &bad).unwrap_err(),
+            EmbeddingsValidationError::BadRequest(_)
+        ));
     }
 
     #[test]
-    fn search_ranks_and_filters_candidates() {
-        let (store, embedder) = setup();
-        let sync = SyncRequest {
-            namespace: "/ns".into(),
-            full: false,
-            upsert: vec![
-                UpsertItem {
-                    id: "cat".into(),
-                    hash: "1".into(),
-                    text: "fluffy orange cat".into(),
-                },
-                UpsertItem {
-                    id: "dog".into(),
-                    hash: "2".into(),
-                    text: "loyal brown dog".into(),
-                },
-                UpsertItem {
-                    id: "bird".into(),
-                    hash: "3".into(),
-                    text: "singing blue bird".into(),
-                },
-            ],
-            delete_ids: vec![],
-        };
-        run_sync(&store, &embedder, &sync).unwrap();
+    fn run_embeddings_routes_input_types() {
+        let rec = RecordingEmbedder::new("mock");
+        let raw = run_embeddings(&rec, &["a".into()], EmbeddingInputType::Raw).unwrap();
+        assert_eq!(raw.model, "mock");
+        assert_eq!(raw.data.len(), 1);
+        assert_eq!(*rec.calls.lock().unwrap(), vec!["raw"]);
 
-        let all = run_search(
-            &store,
-            &embedder,
-            &SearchRequest {
-                namespace: "/ns".into(),
-                query: "orange cat".into(),
-                limit: Some(10),
-                candidate_ids: None,
-            },
+        let doc = run_embeddings(
+            &rec,
+            &["d1".into(), "d2".into()],
+            EmbeddingInputType::Document,
         )
         .unwrap();
-        assert_eq!(all.items.len(), 3);
-        assert!(all.items[0].score >= all.items[1].score);
+        assert_eq!(doc.data.len(), 2);
+        assert!(rec.calls.lock().unwrap().contains(&"documents"));
 
-        let empty = run_search(
-            &store,
-            &embedder,
-            &SearchRequest {
-                namespace: "/ns".into(),
-                query: "cat".into(),
-                limit: Some(10),
-                candidate_ids: Some(vec![]),
-            },
-        )
-        .unwrap();
-        assert!(empty.items.is_empty());
+        let query =
+            run_embeddings(&rec, &["q1".into(), "q2".into()], EmbeddingInputType::Query).unwrap();
+        assert_eq!(query.data.len(), 2);
+        assert_eq!(query.data[0].index, 0);
+        assert_eq!(query.data[1].index, 1);
+    }
 
-        let filtered = run_search(
-            &store,
-            &embedder,
-            &SearchRequest {
-                namespace: "/ns".into(),
-                query: "cat".into(),
-                limit: Some(10),
-                candidate_ids: Some(vec!["dog".into(), "bird".into()]),
-            },
-        )
-        .unwrap();
-        assert_eq!(filtered.items.len(), 2);
-        assert!(filtered
-            .items
-            .iter()
-            .all(|i| i.id == "dog" || i.id == "bird"));
+    #[test]
+    fn run_embeddings_sub_batches() {
+        let rec = RecordingEmbedder::new("mock");
+        let n = EMBED_SUB_BATCH_SIZE + EMBED_SUB_BATCH_SIZE / 2;
+        let texts: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        let resp = run_embeddings(&rec, &texts, EmbeddingInputType::Raw).unwrap();
+        assert_eq!(resp.data.len(), n);
+        let sizes = rec.chunk_sizes.lock().unwrap().clone();
+        assert!(sizes.len() >= 2);
+        assert!(sizes.iter().all(|&s| s <= EMBED_SUB_BATCH_SIZE));
+        assert_eq!(sizes.iter().sum::<usize>(), n);
     }
 }

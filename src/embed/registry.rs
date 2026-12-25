@@ -50,7 +50,7 @@ impl PromptStyle {
 pub struct DimSupport {
     pub min: usize,
     pub max: usize,
-    /// Canonical full dimension (omitted from stored model id when used).
+    /// Canonical full dimension (omitted from the model id when used).
     pub full: usize,
 }
 
@@ -79,7 +79,7 @@ pub struct ResolvedModel {
 }
 
 impl ResolvedModel {
-    /// Identifier stored in SQLite (`repo` or `repo:dim` when truncated).
+    /// Canonical model id (`repo` or `repo:dim` when truncated).
     pub fn storage_model_id(&self, dim: Option<usize>) -> String {
         match (dim, self.dim) {
             (Some(d), Some(support)) if d != support.full => {

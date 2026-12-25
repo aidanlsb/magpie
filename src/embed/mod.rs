@@ -20,15 +20,14 @@ use anyhow::Result;
 use crate::config::EmbedParams;
 
 /// Max texts per underlying inference call (keeps peak memory bounded on bulk
-/// `/v1/embeddings` and large sync batches).
+/// `/v1/embeddings` requests).
 pub const EMBED_SUB_BATCH_SIZE: usize = 32;
 
 /// Pluggable embedding backend.
 ///
-/// Implementations must return **unit-normalized** `f32` vectors so cosine
-/// similarity reduces to a dot product in the store layer.
+/// Implementations must return **unit-normalized** `f32` vectors.
 pub trait Embedder: Send + Sync {
-    /// Stable model identifier stored alongside each vector
+    /// Stable canonical model identifier
     /// (e.g. `google/embeddinggemma-2` or `google/embeddinggemma-2:256`).
     fn model_id(&self) -> &str;
 
