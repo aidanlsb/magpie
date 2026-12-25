@@ -11,7 +11,7 @@ use fastembed::{
 
 use super::device::select_device;
 use super::registry::{BackendKind, PromptStyle, ResolvedModel};
-use super::Embedder;
+use super::{embed_in_batches, Embedder, EMBED_SUB_BATCH_SIZE};
 use crate::config::EmbedParams;
 
 const PROMPT_DOCUMENT: &str = "Document";
@@ -71,17 +71,9 @@ impl CandleEmbedder {
             .map_err(|_| anyhow::anyhow!("embedder mutex poisoned"))?;
         f(&guard)
     }
-}
 
-impl Embedder for CandleEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
-    }
-
-    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// One sub-batch of document-prompted embeddings (no further chunking).
+    fn embed_documents_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         self.with_inner(|inner| match inner {
             CandleInner::Gemma2(m) => gemma2_embed(m, texts, Some(PROMPT_DOCUMENT)),
             CandleInner::Nomic(m) => {
@@ -103,6 +95,35 @@ impl Embedder for CandleEmbedder {
                 m.embed(&prefixed)
                     .map_err(|e| anyhow::anyhow!("qwen3 embed failed: {e}"))
             }
+        })
+    }
+
+    /// One sub-batch of verbatim embeddings (no task prompts / string prefixes).
+    fn embed_raw_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.with_inner(|inner| match inner {
+            // None prompt name → fastembed skips EmbeddingGemma task prompts.
+            CandleInner::Gemma2(m) => gemma2_embed(m, texts, None),
+            CandleInner::Nomic(m) => m
+                .embed(texts)
+                .map_err(|e| anyhow::anyhow!("nomic embed failed: {e}")),
+            CandleInner::Bert(m) => m
+                .embed(texts)
+                .map_err(|e| anyhow::anyhow!("bert embed failed: {e}")),
+            CandleInner::Qwen3(m) => m
+                .embed(texts)
+                .map_err(|e| anyhow::anyhow!("qwen3 embed failed: {e}")),
+        })
+    }
+}
+
+impl Embedder for CandleEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        embed_in_batches(texts, EMBED_SUB_BATCH_SIZE, |chunk| {
+            self.embed_documents_chunk(chunk)
         })
     }
 
@@ -136,6 +157,12 @@ impl Embedder for CandleEmbedder {
                 out.pop()
                     .ok_or_else(|| anyhow::anyhow!("embedder returned empty result"))
             }
+        })
+    }
+
+    fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        embed_in_batches(texts, EMBED_SUB_BATCH_SIZE, |chunk| {
+            self.embed_raw_chunk(chunk)
         })
     }
 }

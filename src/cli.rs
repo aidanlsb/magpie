@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use crate::config::{Config, DEFAULT_ADDR, DEFAULT_MODEL};
+use crate::config::{parse_idle_unload, Config, DEFAULT_ADDR, DEFAULT_IDLE_UNLOAD, DEFAULT_MODEL};
 use crate::embed::{lazy_embedder, Embedder, LazyEmbedder};
 use crate::ops::{run_search, run_sync};
 use crate::protocol::{SearchRequest, SyncRequest};
@@ -73,7 +73,7 @@ pub enum Commands {
         #[arg(long, env = "MAGPIE_DB")]
         db: Option<PathBuf>,
     },
-    /// Run the warm local HTTP server.
+    /// Run the local HTTP server.
     Serve {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
@@ -90,6 +90,10 @@ pub enum Commands {
         /// Bind address (host:port).
         #[arg(long, env = "MAGPIE_ADDR", default_value = DEFAULT_ADDR)]
         addr: String,
+        /// Unload model weights after this idle duration (`0` disables).
+        /// Accepts human durations like `30s`, `10m`, `1h`. Default: `10m`.
+        #[arg(long, env = "MAGPIE_IDLE_UNLOAD", default_value = DEFAULT_IDLE_UNLOAD)]
+        idle_unload: String,
     },
     /// Print version information.
     Version,
@@ -129,10 +133,18 @@ pub fn run(cli: Cli) -> Result<()> {
             cache_dir,
             db,
             addr,
+            idle_unload,
         } => {
             let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
             rt.block_on(cmd_serve(
-                &model, dim, max_length, &device, cache_dir, db, &addr,
+                &model,
+                dim,
+                max_length,
+                &device,
+                cache_dir,
+                db,
+                &addr,
+                &idle_unload,
             ))
         }
         Commands::Version => {
@@ -230,6 +242,7 @@ fn cmd_search(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_serve(
     model: &str,
     dim: Option<usize>,
@@ -238,6 +251,7 @@ async fn cmd_serve(
     cache_dir: Option<PathBuf>,
     db: Option<PathBuf>,
     addr: &str,
+    idle_unload: &str,
 ) -> Result<()> {
     let cfg = Config::resolve(
         Some(model),
@@ -250,31 +264,45 @@ async fn cmd_serve(
     )?;
     cfg.ensure_dirs()?;
 
+    let idle = parse_idle_unload(idle_unload)?;
+    let idle_enabled = !idle.is_zero();
+
     eprintln!(
-        "magpie serve: model={} backend={:?} db={} addr={}",
+        "magpie serve: model={} backend={:?} db={} addr={} idle_unload={}",
         cfg.model_id,
         cfg.model.backend,
         cfg.db_path.display(),
-        cfg.addr
+        cfg.addr,
+        if idle_enabled {
+            idle_unload
+        } else {
+            "disabled"
+        }
     );
-    eprintln!("loading embedding model…");
+
     let embedder = LazyEmbedder::new(cfg.embed_params());
-    embedder.warm()?;
+    if idle_enabled {
+        eprintln!("model loads lazily on first /v1/embeddings, /sync, or /search");
+    } else {
+        eprintln!("loading embedding model…");
+        embedder.warm()?;
+    }
     let model_id = embedder.model_id().to_string();
+    // Store is opened for /sync and /search; /v1/embeddings never touches it.
     let store = VectorStore::open(&cfg.db_path)?;
 
     let state = Arc::new(AppState {
         embedder: Arc::new(embedder),
         store: Mutex::new(store),
         model: model_id,
-        ready: true,
     });
 
     let sock: SocketAddr = cfg
         .addr
         .parse()
         .with_context(|| format!("invalid bind address '{}'", cfg.addr))?;
-    server::serve(sock, state).await
+    let idle_opt = if idle_enabled { Some(idle) } else { None };
+    server::serve(sock, state, idle_opt).await
 }
 
 fn read_json_stdin<T: serde::de::DeserializeOwned>() -> Result<T> {
