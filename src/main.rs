@@ -1,0 +1,26 @@
+use anyhow::Result;
+use clap::Parser;
+
+fn main() {
+    if let Err(err) = try_main() {
+        eprintln!("error: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn try_main() -> Result<()> {
+    init_tracing();
+    let cli = magpie::cli::Cli::parse();
+    magpie::cli::run(cli)
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .compact()
+        .init();
+}
