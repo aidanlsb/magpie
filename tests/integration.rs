@@ -100,7 +100,6 @@ async fn http_health_sync_search() {
         model: embedder.model_id().to_string(),
         embedder,
         store: Mutex::new(VectorStore::open_in_memory().unwrap()),
-        ready: true,
     });
 
     let app = router(Arc::clone(&state));
@@ -159,4 +158,57 @@ async fn http_health_sync_search() {
         serde_json::from_slice(&search_res.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(search_json["items"][0]["id"], "1");
+}
+
+#[tokio::test]
+async fn http_v1_embeddings() {
+    let embedder: Arc<dyn Embedder> =
+        Arc::new(MockEmbedder::new("google/embeddinggemma-2:256", 16));
+    let state = Arc::new(AppState {
+        model: "google/embeddinggemma-2:256".into(),
+        embedder,
+        store: Mutex::new(VectorStore::open_in_memory().unwrap()),
+    });
+
+    let app = router(Arc::clone(&state));
+    let body = serde_json::json!({
+        "model": "google/embeddinggemma-2:256",
+        "input": ["one", "two"]
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json["object"], "list");
+    assert_eq!(json["model"], "google/embeddinggemma-2:256");
+    assert_eq!(json["data"].as_array().unwrap().len(), 2);
+
+    // Alias must not match the canonical served id.
+    let app = router(state);
+    let body = serde_json::json!({
+        "model": "embeddinggemma-2",
+        "input": "x"
+    });
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }

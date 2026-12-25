@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 
 use super::registry::PromptStyle;
-use super::{l2_normalize, Embedder};
+use super::{embed_in_batches, l2_normalize, Embedder, EMBED_SUB_BATCH_SIZE};
 use crate::config::EmbedParams;
 
 /// ONNX `TextEmbedding` wrapper. Built only with `--features onnx`.
@@ -43,7 +43,7 @@ impl OnnxEmbedder {
         })
     }
 
-    fn embed_raw(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    fn infer_chunk(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let mut guard = self
             .inner
             .lock()
@@ -64,21 +64,28 @@ impl Embedder for OnnxEmbedder {
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let prefixed: Vec<String> = texts
-            .iter()
-            .map(|t| self.prompt.prefix_document(t))
-            .collect();
-        self.embed_raw(&prefixed)
+        embed_in_batches(texts, EMBED_SUB_BATCH_SIZE, |chunk| {
+            let prefixed: Vec<String> = chunk
+                .iter()
+                .map(|t| self.prompt.prefix_document(t))
+                .collect();
+            self.infer_chunk(&prefixed)
+        })
     }
 
     fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let prefixed = self.prompt.prefix_query(text);
-        let mut out = self.embed_raw(&[prefixed])?;
+        let mut out = self.infer_chunk(&[prefixed])?;
         out.pop()
             .ok_or_else(|| anyhow::anyhow!("embedder returned empty result"))
+    }
+
+    fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        // Verbatim: no PromptStyle prefixes (callers supply their own if needed).
+        embed_in_batches(texts, EMBED_SUB_BATCH_SIZE, |chunk| {
+            let owned: Vec<String> = chunk.iter().map(|t| (*t).to_string()).collect();
+            self.infer_chunk(&owned)
+        })
     }
 }
 

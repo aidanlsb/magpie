@@ -2,8 +2,51 @@
 
 use std::env;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+
+/// Default idle-unload duration for `magpie serve` (`10m`).
+pub const DEFAULT_IDLE_UNLOAD: &str = "10m";
+
+/// Parse a human duration like `30s`, `10m`, `1h`, or `0` (disabled).
+///
+/// Accepted units: `s` / `sec` / `secs` / `second` / `seconds`,
+/// `m` / `min` / `mins` / `minute` / `minutes`,
+/// `h` / `hr` / `hrs` / `hour` / `hours`. Bare `0` means disabled.
+pub fn parse_idle_unload(s: &str) -> Result<Duration> {
+    let raw = s.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        bail!("idle-unload duration must not be empty");
+    }
+    if raw == "0" {
+        return Ok(Duration::ZERO);
+    }
+
+    let split = raw
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_alphabetic())
+        .map(|(i, _)| i)
+        .unwrap_or(raw.len());
+    let (num_str, unit) = raw.split_at(split);
+    if num_str.is_empty() {
+        bail!("idle-unload duration '{s}' missing number");
+    }
+    let n: u64 = num_str
+        .parse()
+        .with_context(|| format!("invalid idle-unload number in '{s}'"))?;
+    if n == 0 {
+        return Ok(Duration::ZERO);
+    }
+
+    let secs = match unit {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => n,
+        "m" | "min" | "mins" | "minute" | "minutes" => n.saturating_mul(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" => n.saturating_mul(3600),
+        other => bail!("unknown idle-unload unit '{other}' in '{s}' (expected s, m, or h)"),
+    };
+    Ok(Duration::from_secs(secs))
+}
 
 use crate::embed::{resolve_model, validate_params, ResolvedModel};
 
@@ -256,5 +299,17 @@ mod tests {
         let err =
             Config::resolve(Some("NotARealModel"), None, None, None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("unknown model"));
+    }
+
+    #[test]
+    fn parse_idle_unload_durations() {
+        assert_eq!(parse_idle_unload("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_idle_unload("0s").unwrap(), Duration::ZERO);
+        assert_eq!(parse_idle_unload("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_idle_unload("10m").unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_idle_unload("1h").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_idle_unload("90").unwrap(), Duration::from_secs(90));
+        assert!(parse_idle_unload("10x").is_err());
+        assert!(parse_idle_unload("").is_err());
     }
 }
