@@ -1,16 +1,13 @@
 //! Embedding backends behind a testable [`Embedder`] trait.
 
-mod candle;
-mod device;
 mod lazy;
-#[cfg(feature = "onnx")]
-mod onnx;
+mod llama;
 mod registry;
 
-pub use candle::{validate_params, CandleEmbedder};
 pub use lazy::LazyEmbedder;
+pub use llama::LlamaEmbedder;
 pub use registry::{
-    known_aliases, resolve_model, BackendKind, DimSupport, ModelSpec, PromptStyle, ResolvedModel,
+    known_aliases, resolve_model, DimSupport, ModelSpec, PromptStyle, ResolvedModel,
 };
 
 use std::time::Duration;
@@ -84,14 +81,7 @@ pub fn embed_in_batches(
 
 /// Eagerly construct the production embedder for `params` (downloads on first use).
 pub fn create_embedder(params: &EmbedParams) -> Result<Box<dyn Embedder>> {
-    match &params.model.backend {
-        BackendKind::EmbeddingGemma2
-        | BackendKind::NomicV2Moe
-        | BackendKind::BertText
-        | BackendKind::Qwen3 => Ok(Box::new(CandleEmbedder::load(params)?)),
-        #[cfg(feature = "onnx")]
-        BackendKind::Onnx(model) => Ok(Box::new(onnx::OnnxEmbedder::load(model.clone(), params)?)),
-    }
+    Ok(Box::new(LlamaEmbedder::load(params)?))
 }
 
 /// Construct a lazy production embedder (no download until embed).

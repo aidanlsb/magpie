@@ -133,9 +133,8 @@ fn cmd_setup(
     let cfg = Config::resolve(Some(model), dim, max_length, Some(device), cache_dir, None)?;
     cfg.ensure_dirs()?;
     eprintln!(
-        "magpie setup: model={} backend={:?} dim={:?} max_length={} device={:?} cache={}",
+        "magpie setup: model={} dim={:?} max_length={} device={:?} cache={}",
         cfg.model_id,
-        cfg.model.backend,
         cfg.dim,
         cfg.max_length,
         cfg.device,
@@ -195,9 +194,8 @@ async fn cmd_serve(
     let idle_enabled = !idle.is_zero();
 
     eprintln!(
-        "magpie serve: model={} backend={:?} addr={} idle_unload={}",
+        "magpie serve: model={} addr={} idle_unload={}",
         cfg.model_id,
-        cfg.model.backend,
         cfg.addr,
         if idle_enabled {
             idle_unload
