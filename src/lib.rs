@@ -8,8 +8,11 @@ pub mod protocol;
 pub mod server;
 pub mod store;
 
-pub use config::Config;
-pub use embed::{Embedder, FastEmbedEmbedder, MockEmbedder};
+pub use config::{Config, DevicePref, EmbedParams, DEFAULT_ADDR, DEFAULT_MODEL};
+pub use embed::{
+    create_embedder, known_aliases, lazy_embedder, resolve_model, BackendKind, CandleEmbedder,
+    Embedder, LazyEmbedder, MockEmbedder, PromptStyle, ResolvedModel,
+};
 pub use ops::{run_search, run_sync};
 pub use protocol::{
     SearchItem, SearchRequest, SearchResponse, SyncRequest, SyncResponse, UpsertItem,

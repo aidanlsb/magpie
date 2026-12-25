@@ -4,19 +4,55 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use fastembed::EmbeddingModel;
+
+use crate::embed::{resolve_model, validate_params, ResolvedModel};
 
 /// Default HTTP bind address for `magpie serve`.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8182";
 
-/// Default embedding model (compact quantized Nomic v1.5).
-pub const DEFAULT_MODEL: &str = "NomicEmbedTextV15Q";
+/// Default Hugging Face repo / alias for EmbeddingGemma 2 (270M text tower).
+pub const DEFAULT_MODEL: &str = "google/embeddinggemma-2";
+
+/// Preferred inference device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DevicePref {
+    /// Metal on macOS when available (BF16 for EmbeddingGemma 2); otherwise CPU + F32.
+    #[default]
+    Auto,
+    /// Force CPU + F32.
+    Cpu,
+}
+
+impl DevicePref {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
+            other => bail!("unknown device '{other}' (expected auto|cpu)"),
+        }
+    }
+}
+
+/// Parameters needed to construct a production embedder.
+#[derive(Debug, Clone)]
+pub struct EmbedParams {
+    pub model: ResolvedModel,
+    pub model_id: String,
+    pub dim: Option<usize>,
+    pub max_length: usize,
+    pub device: DevicePref,
+    pub cache_dir: PathBuf,
+}
 
 /// Resolved Magpie configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub model: EmbeddingModel,
+    pub model: ResolvedModel,
+    /// Identifier stored in SQLite: `repo` or `repo:dim` when truncated.
     pub model_id: String,
+    pub dim: Option<usize>,
+    pub max_length: usize,
+    pub device: DevicePref,
     pub cache_dir: PathBuf,
     pub db_path: PathBuf,
     pub addr: String,
@@ -26,19 +62,39 @@ impl Config {
     /// Build config from CLI overrides and environment variables.
     pub fn resolve(
         model: Option<&str>,
+        dim: Option<usize>,
+        max_length: Option<usize>,
+        device: Option<&str>,
         cache_dir: Option<PathBuf>,
         db_path: Option<PathBuf>,
         addr: Option<&str>,
     ) -> Result<Self> {
-        let model_id = model
+        let model_input = model
             .map(str::to_string)
             .or_else(|| env::var("MAGPIE_MODEL").ok())
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
-        let model: EmbeddingModel = model_id
-            .parse()
-            .map_err(|e: String| anyhow::anyhow!("{e}"))
-            .with_context(|| format!("unknown embedding model '{model_id}'"))?;
+        let resolved = resolve_model(&model_input)?;
+
+        let dim = dim.or_else(|| env::var("MAGPIE_DIM").ok().and_then(|s| s.parse().ok()));
+
+        let max_length = max_length
+            .or_else(|| {
+                env::var("MAGPIE_MAX_LENGTH")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
+            .unwrap_or(resolved.default_max_length);
+
+        validate_params(&resolved, dim, max_length)?;
+
+        let device = match device {
+            Some(s) => DevicePref::parse(s)?,
+            None => match env::var("MAGPIE_DEVICE") {
+                Ok(s) => DevicePref::parse(&s)?,
+                Err(_) => DevicePref::Auto,
+            },
+        };
 
         let cache_dir = cache_dir
             .or_else(|| env::var_os("MAGPIE_CACHE_DIR").map(PathBuf::from))
@@ -57,14 +113,29 @@ impl Config {
             bail!("bind address must not be empty");
         }
 
-        let resolved_id = format!("{:?}", model);
+        let model_id = resolved.storage_model_id(dim);
         Ok(Self {
-            model,
-            model_id: resolved_id,
+            model: resolved,
+            model_id,
+            dim,
+            max_length,
+            device,
             cache_dir,
             db_path,
             addr,
         })
+    }
+
+    /// Parameters for constructing / lazily loading the embedder.
+    pub fn embed_params(&self) -> EmbedParams {
+        EmbedParams {
+            model: self.model.clone(),
+            model_id: self.model_id.clone(),
+            dim: self.dim,
+            max_length: self.max_length,
+            device: self.device,
+            cache_dir: self.cache_dir.clone(),
+        }
     }
 
     /// Ensure cache and data parent directories exist.
@@ -104,23 +175,86 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::BackendKind;
 
     #[test]
-    fn default_model_parses() {
-        let cfg = Config::resolve(None, None, None, None).unwrap();
-        assert_eq!(cfg.model_id, "NomicEmbedTextV15Q");
+    fn default_model_resolves() {
+        let cfg = Config::resolve(None, None, None, None, None, None, None).unwrap();
+        assert_eq!(cfg.model.repo_id, DEFAULT_MODEL);
+        assert_eq!(cfg.model_id, DEFAULT_MODEL);
+        assert_eq!(cfg.model.backend, BackendKind::EmbeddingGemma2);
+        assert_eq!(cfg.dim, None);
+        assert_eq!(cfg.max_length, 2048);
+        assert_eq!(cfg.device, DevicePref::Auto);
         assert_eq!(cfg.addr, DEFAULT_ADDR);
     }
 
     #[test]
-    fn model_override_via_arg() {
-        let cfg = Config::resolve(Some("AllMiniLML6V2"), None, None, None).unwrap();
-        assert_eq!(cfg.model_id, "AllMiniLML6V2");
+    fn alias_resolves() {
+        let cfg =
+            Config::resolve(Some("embeddinggemma-2"), None, None, None, None, None, None).unwrap();
+        assert_eq!(cfg.model.repo_id, "google/embeddinggemma-2");
+    }
+
+    #[test]
+    fn truncated_dim_enters_model_id() {
+        let cfg = Config::resolve(
+            Some("google/embeddinggemma-2"),
+            Some(256),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.model_id, "google/embeddinggemma-2:256");
+        assert_eq!(cfg.dim, Some(256));
+    }
+
+    #[test]
+    fn rejects_invalid_dim_for_gemma() {
+        let err = Config::resolve(None, Some(64), None, None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("dim must be"));
+    }
+
+    #[test]
+    fn rejects_dim_for_nomic() {
+        let err = Config::resolve(
+            Some("nomic-v2-moe"),
+            Some(256),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("does not support --dim"));
+    }
+
+    #[test]
+    fn rejects_invalid_max_length() {
+        let err = Config::resolve(None, None, Some(0), None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("max-length"));
+    }
+
+    #[test]
+    fn device_cpu_parses() {
+        let cfg = Config::resolve(None, None, None, Some("cpu"), None, None, None).unwrap();
+        assert_eq!(cfg.device, DevicePref::Cpu);
+    }
+
+    #[test]
+    fn unknown_device_errors() {
+        let err = Config::resolve(None, None, None, Some("cuda"), None, None, None).unwrap_err();
+        assert!(err.to_string().contains("unknown device"));
     }
 
     #[test]
     fn unknown_model_errors() {
-        let err = Config::resolve(Some("NotARealModel"), None, None, None).unwrap_err();
-        assert!(err.to_string().contains("unknown embedding model"));
+        let err =
+            Config::resolve(Some("NotARealModel"), None, None, None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("unknown model"));
     }
 }

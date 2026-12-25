@@ -1,17 +1,29 @@
 //! Embedding backends behind a testable [`Embedder`] trait.
 
-mod fast;
+mod candle;
+mod device;
+mod lazy;
+#[cfg(feature = "onnx")]
+mod onnx;
+mod registry;
 
-pub use fast::FastEmbedEmbedder;
+pub use candle::{validate_params, CandleEmbedder};
+pub use lazy::LazyEmbedder;
+pub use registry::{
+    known_aliases, resolve_model, BackendKind, DimSupport, ModelSpec, PromptStyle, ResolvedModel,
+};
 
 use anyhow::Result;
+
+use crate::config::EmbedParams;
 
 /// Pluggable embedding backend.
 ///
 /// Implementations must return **unit-normalized** `f32` vectors so cosine
 /// similarity reduces to a dot product in the store layer.
 pub trait Embedder: Send + Sync {
-    /// Stable model identifier stored alongside each vector (e.g. `NomicEmbedTextV15Q`).
+    /// Stable model identifier stored alongside each vector
+    /// (e.g. `google/embeddinggemma-2` or `google/embeddinggemma-2:256`).
     fn model_id(&self) -> &str;
 
     /// Embed document / passage texts (apply model-appropriate prefixes).
@@ -21,51 +33,29 @@ pub trait Embedder: Send + Sync {
     fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
 }
 
+/// Eagerly construct the production embedder for `params` (downloads on first use).
+pub fn create_embedder(params: &EmbedParams) -> Result<Box<dyn Embedder>> {
+    match &params.model.backend {
+        BackendKind::EmbeddingGemma2
+        | BackendKind::NomicV2Moe
+        | BackendKind::BertText
+        | BackendKind::Qwen3 => Ok(Box::new(CandleEmbedder::load(params)?)),
+        #[cfg(feature = "onnx")]
+        BackendKind::Onnx(model) => Ok(Box::new(onnx::OnnxEmbedder::load(model.clone(), params)?)),
+    }
+}
+
+/// Construct a lazy production embedder (no download until embed).
+pub fn lazy_embedder(params: EmbedParams) -> LazyEmbedder {
+    LazyEmbedder::new(params)
+}
+
 /// L2-normalize a vector in place. No-op for zero vectors.
 pub fn l2_normalize(v: &mut [f32]) {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > f32::EPSILON {
         for x in v {
             *x /= norm;
-        }
-    }
-}
-
-/// Prefix style for models that expect query/document markers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefixStyle {
-    None,
-    /// Nomic: `search_query:` / `search_document:`
-    Nomic,
-    /// E5 family: `query: ` / `passage: `
-    E5,
-}
-
-impl PrefixStyle {
-    pub fn for_model_id(model_id: &str) -> Self {
-        let lower = model_id.to_ascii_lowercase();
-        if lower.contains("nomic") {
-            Self::Nomic
-        } else if lower.contains("e5") || lower.contains("multilinguale5") {
-            Self::E5
-        } else {
-            Self::None
-        }
-    }
-
-    pub fn prefix_document(self, text: &str) -> String {
-        match self {
-            Self::None => text.to_string(),
-            Self::Nomic => format!("search_document: {text}"),
-            Self::E5 => format!("passage: {text}"),
-        }
-    }
-
-    pub fn prefix_query(self, text: &str) -> String {
-        match self {
-            Self::None => text.to_string(),
-            Self::Nomic => format!("search_query: {text}"),
-            Self::E5 => format!("query: {text}"),
         }
     }
 }
@@ -86,13 +76,11 @@ impl MockEmbedder {
     }
 
     fn embed_one(&self, text: &str) -> Vec<f32> {
-        // Simple character-frequency hash into a fixed-dim unit vector.
         let mut v = vec![0.0f32; self.dims];
         for (i, b) in text.bytes().enumerate() {
             let idx = (i + b as usize) % self.dims;
             v[idx] += (b as f32) * 0.01 + 0.1;
         }
-        // Bias first dim by length so similar texts cluster somewhat.
         v[0] += text.len() as f32 * 0.001;
         l2_normalize(&mut v);
         v
@@ -123,14 +111,6 @@ mod tests {
         l2_normalize(&mut v);
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn nomic_prefixes() {
-        let p = PrefixStyle::for_model_id("NomicEmbedTextV15Q");
-        assert_eq!(p, PrefixStyle::Nomic);
-        assert!(p.prefix_query("hi").starts_with("search_query:"));
-        assert!(p.prefix_document("doc").starts_with("search_document:"));
     }
 
     #[test]
