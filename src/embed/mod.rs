@@ -1,10 +1,21 @@
 //! Embedding backends behind a testable [`Embedder`] trait.
 
-mod fast;
+mod candle;
+mod device;
+mod lazy;
+#[cfg(feature = "onnx")]
+mod onnx;
+mod registry;
 
-pub use fast::FastEmbedEmbedder;
+pub use candle::{validate_params, CandleEmbedder};
+pub use lazy::LazyEmbedder;
+pub use registry::{
+    known_aliases, resolve_model, BackendKind, DimSupport, ModelSpec, PromptStyle, ResolvedModel,
+};
 
 use anyhow::Result;
+
+use crate::config::EmbedParams;
 
 /// Pluggable embedding backend.
 ///
@@ -20,6 +31,23 @@ pub trait Embedder: Send + Sync {
 
     /// Embed a single search query.
     fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
+}
+
+/// Eagerly construct the production embedder for `params` (downloads on first use).
+pub fn create_embedder(params: &EmbedParams) -> Result<Box<dyn Embedder>> {
+    match &params.model.backend {
+        BackendKind::EmbeddingGemma2
+        | BackendKind::NomicV2Moe
+        | BackendKind::BertText
+        | BackendKind::Qwen3 => Ok(Box::new(CandleEmbedder::load(params)?)),
+        #[cfg(feature = "onnx")]
+        BackendKind::Onnx(model) => Ok(Box::new(onnx::OnnxEmbedder::load(model.clone(), params)?)),
+    }
+}
+
+/// Construct a lazy production embedder (no download until embed).
+pub fn lazy_embedder(params: EmbedParams) -> LazyEmbedder {
+    LazyEmbedder::new(params)
 }
 
 /// L2-normalize a vector in place. No-op for zero vectors.
@@ -48,13 +76,11 @@ impl MockEmbedder {
     }
 
     fn embed_one(&self, text: &str) -> Vec<f32> {
-        // Simple character-frequency hash into a fixed-dim unit vector.
         let mut v = vec![0.0f32; self.dims];
         for (i, b) in text.bytes().enumerate() {
             let idx = (i + b as usize) % self.dims;
             v[idx] += (b as f32) * 0.01 + 0.1;
         }
-        // Bias first dim by length so similar texts cluster somewhat.
         v[0] += text.len() as f32 * 0.001;
         l2_normalize(&mut v);
         v

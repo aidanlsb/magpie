@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use crate::config::{Config, DEFAULT_ADDR, DEFAULT_DIM, DEFAULT_MAX_LENGTH, DEFAULT_MODEL};
-use crate::embed::{Embedder, FastEmbedEmbedder};
+use crate::config::{Config, DEFAULT_ADDR, DEFAULT_MODEL};
+use crate::embed::{lazy_embedder, Embedder, LazyEmbedder};
 use crate::ops::{run_search, run_sync};
 use crate::protocol::{SearchRequest, SyncRequest};
 use crate::server::{self, AppState};
@@ -27,15 +27,15 @@ pub struct Cli {
 pub enum Commands {
     /// Download/initialize the embedding model into the cache (idempotent).
     Setup {
-        /// Hugging Face repo id (default: google/embeddinggemma-2).
+        /// Model alias or Hugging Face repo id (default: google/embeddinggemma-2).
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
-        /// Matryoshka output dimension (128..=768).
-        #[arg(long, env = "MAGPIE_DIM", default_value_t = DEFAULT_DIM)]
-        dim: usize,
-        /// Tokenizer truncation length (1..=8192; default 2048).
-        #[arg(long, env = "MAGPIE_MAX_LENGTH", default_value_t = DEFAULT_MAX_LENGTH)]
-        max_length: usize,
+        /// Matryoshka output dimension (model-dependent; e.g. 128..=768 for EmbeddingGemma 2).
+        #[arg(long, env = "MAGPIE_DIM")]
+        dim: Option<usize>,
+        /// Tokenizer truncation length (model-dependent default; e.g. 2048 for EmbeddingGemma 2).
+        #[arg(long, env = "MAGPIE_MAX_LENGTH")]
+        max_length: Option<usize>,
         /// Inference device: `auto` (Metal on macOS) or `cpu`.
         #[arg(long, env = "MAGPIE_DEVICE", default_value = "auto")]
         device: String,
@@ -47,10 +47,10 @@ pub enum Commands {
     Sync {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
-        #[arg(long, env = "MAGPIE_DIM", default_value_t = DEFAULT_DIM)]
-        dim: usize,
-        #[arg(long, env = "MAGPIE_MAX_LENGTH", default_value_t = DEFAULT_MAX_LENGTH)]
-        max_length: usize,
+        #[arg(long, env = "MAGPIE_DIM")]
+        dim: Option<usize>,
+        #[arg(long, env = "MAGPIE_MAX_LENGTH")]
+        max_length: Option<usize>,
         #[arg(long, env = "MAGPIE_DEVICE", default_value = "auto")]
         device: String,
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
@@ -62,10 +62,10 @@ pub enum Commands {
     Search {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
-        #[arg(long, env = "MAGPIE_DIM", default_value_t = DEFAULT_DIM)]
-        dim: usize,
-        #[arg(long, env = "MAGPIE_MAX_LENGTH", default_value_t = DEFAULT_MAX_LENGTH)]
-        max_length: usize,
+        #[arg(long, env = "MAGPIE_DIM")]
+        dim: Option<usize>,
+        #[arg(long, env = "MAGPIE_MAX_LENGTH")]
+        max_length: Option<usize>,
         #[arg(long, env = "MAGPIE_DEVICE", default_value = "auto")]
         device: String,
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
@@ -77,10 +77,10 @@ pub enum Commands {
     Serve {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
-        #[arg(long, env = "MAGPIE_DIM", default_value_t = DEFAULT_DIM)]
-        dim: usize,
-        #[arg(long, env = "MAGPIE_MAX_LENGTH", default_value_t = DEFAULT_MAX_LENGTH)]
-        max_length: usize,
+        #[arg(long, env = "MAGPIE_DIM")]
+        dim: Option<usize>,
+        #[arg(long, env = "MAGPIE_MAX_LENGTH")]
+        max_length: Option<usize>,
         #[arg(long, env = "MAGPIE_DEVICE", default_value = "auto")]
         device: String,
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
@@ -142,27 +142,17 @@ pub fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn load_embedder(cfg: &Config) -> Result<FastEmbedEmbedder> {
-    FastEmbedEmbedder::new(
-        &cfg.model,
-        &cfg.cache_dir,
-        cfg.dim,
-        cfg.max_length,
-        cfg.device,
-    )
-}
-
 fn cmd_setup(
     model: &str,
-    dim: usize,
-    max_length: usize,
+    dim: Option<usize>,
+    max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
 ) -> Result<()> {
     let cfg = Config::resolve(
         Some(model),
-        Some(dim),
-        Some(max_length),
+        dim,
+        max_length,
         Some(device),
         cache_dir,
         None,
@@ -170,15 +160,17 @@ fn cmd_setup(
     )?;
     cfg.ensure_dirs()?;
     eprintln!(
-        "magpie setup: model={} dim={} max_length={} device={:?} cache={}",
+        "magpie setup: model={} backend={:?} dim={:?} max_length={} device={:?} cache={}",
         cfg.model_id,
+        cfg.model.backend,
         cfg.dim,
         cfg.max_length,
         cfg.device,
         cfg.cache_dir.display()
     );
     eprintln!("loading model (download on first use)…");
-    let embedder = load_embedder(&cfg)?;
+    let embedder = lazy_embedder(cfg.embed_params());
+    embedder.warm()?;
     let _ = embedder.embed_query("magpie setup probe")?;
     eprintln!("ok: model {} ready", embedder.model_id());
     Ok(())
@@ -186,16 +178,16 @@ fn cmd_setup(
 
 fn cmd_sync(
     model: &str,
-    dim: usize,
-    max_length: usize,
+    dim: Option<usize>,
+    max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> Result<()> {
     let cfg = Config::resolve(
         Some(model),
-        Some(dim),
-        Some(max_length),
+        dim,
+        max_length,
         Some(device),
         cache_dir,
         db,
@@ -203,7 +195,8 @@ fn cmd_sync(
     )?;
     cfg.ensure_dirs()?;
     let req: SyncRequest = read_json_stdin().context("parse sync request JSON")?;
-    let embedder = load_embedder(&cfg)?;
+    // Lazy: unchanged hashes / delete-only syncs never download weights.
+    let embedder = lazy_embedder(cfg.embed_params());
     let store = VectorStore::open(&cfg.db_path)?;
     let resp = run_sync(&store, &embedder, &req)?;
     write_json_stdout(&resp)?;
@@ -212,16 +205,16 @@ fn cmd_sync(
 
 fn cmd_search(
     model: &str,
-    dim: usize,
-    max_length: usize,
+    dim: Option<usize>,
+    max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
     db: Option<PathBuf>,
 ) -> Result<()> {
     let cfg = Config::resolve(
         Some(model),
-        Some(dim),
-        Some(max_length),
+        dim,
+        max_length,
         Some(device),
         cache_dir,
         db,
@@ -229,7 +222,8 @@ fn cmd_search(
     )?;
     cfg.ensure_dirs()?;
     let req: SearchRequest = read_json_stdin().context("parse search request JSON")?;
-    let embedder = load_embedder(&cfg)?;
+    // Lazy: empty candidate_ids returns immediately without loading.
+    let embedder = lazy_embedder(cfg.embed_params());
     let store = VectorStore::open(&cfg.db_path)?;
     let resp = run_search(&store, &embedder, &req)?;
     write_json_stdout(&resp)?;
@@ -238,8 +232,8 @@ fn cmd_search(
 
 async fn cmd_serve(
     model: &str,
-    dim: usize,
-    max_length: usize,
+    dim: Option<usize>,
+    max_length: Option<usize>,
     device: &str,
     cache_dir: Option<PathBuf>,
     db: Option<PathBuf>,
@@ -247,8 +241,8 @@ async fn cmd_serve(
 ) -> Result<()> {
     let cfg = Config::resolve(
         Some(model),
-        Some(dim),
-        Some(max_length),
+        dim,
+        max_length,
         Some(device),
         cache_dir,
         db,
@@ -257,13 +251,15 @@ async fn cmd_serve(
     cfg.ensure_dirs()?;
 
     eprintln!(
-        "magpie serve: model={} db={} addr={}",
+        "magpie serve: model={} backend={:?} db={} addr={}",
         cfg.model_id,
+        cfg.model.backend,
         cfg.db_path.display(),
         cfg.addr
     );
     eprintln!("loading embedding model…");
-    let embedder = load_embedder(&cfg)?;
+    let embedder = LazyEmbedder::new(cfg.embed_params());
+    embedder.warm()?;
     let model_id = embedder.model_id().to_string();
     let store = VectorStore::open(&cfg.db_path)?;
 
