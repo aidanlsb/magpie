@@ -14,7 +14,7 @@ use crate::ops::{run_embeddings, validate_embeddings_request, EmbeddingsValidati
 use crate::protocol::EmbeddingsRequest;
 use crate::server::{self, AppState};
 
-/// Magpie — local embedding CLI and HTTP server.
+/// Magpie — stateless Unix-style local embedding CLI and HTTP server.
 #[derive(Debug, Parser)]
 #[command(name = "magpie", version, about, long_about = None)]
 pub struct Cli {
@@ -55,7 +55,7 @@ pub enum Commands {
         #[arg(long, env = "MAGPIE_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
     },
-    /// Run the local HTTP server.
+    /// Run the local HTTP embedding server (`GET /health`, `POST /v1/embeddings`).
     Serve {
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
