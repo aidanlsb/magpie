@@ -4,8 +4,8 @@ use anyhow::Result;
 
 use crate::embed::{embed_in_batches, Embedder, EMBED_SUB_BATCH_SIZE};
 use crate::protocol::{
-    EmbeddingData, EmbeddingsRequest, EmbeddingsResponse, SearchItem, SearchRequest,
-    SearchResponse, SyncRequest, SyncResponse,
+    EmbeddingData, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse, SearchItem,
+    SearchRequest, SearchResponse, SyncRequest, SyncResponse,
 };
 use crate::store::{cosine_similarity, truncate_snippet, VectorStore};
 
@@ -111,15 +111,32 @@ pub fn run_search(
     Ok(SearchResponse { items: scored })
 }
 
-/// OpenAI-compatible embeddings: verbatim `embed_raw` in bounded sub-batches.
+/// OpenAI-compatible embeddings in bounded sub-batches.
 ///
 /// Stateless — does not touch the vector store. Caller must already have
-/// validated `model` and `encoding_format`.
-pub fn run_embeddings(embedder: &dyn Embedder, texts: &[String]) -> Result<EmbeddingsResponse> {
+/// validated `model`, `encoding_format`, and `input_type`.
+pub fn run_embeddings(
+    embedder: &dyn Embedder,
+    texts: &[String],
+    input_type: EmbeddingInputType,
+) -> Result<EmbeddingsResponse> {
     let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-    let vectors = embed_in_batches(&refs, EMBED_SUB_BATCH_SIZE, |chunk| {
-        embedder.embed_raw(chunk)
-    })?;
+    let vectors = match input_type {
+        EmbeddingInputType::Raw => embed_in_batches(&refs, EMBED_SUB_BATCH_SIZE, |chunk| {
+            embedder.embed_raw(chunk)
+        })?,
+        EmbeddingInputType::Document => embed_in_batches(&refs, EMBED_SUB_BATCH_SIZE, |chunk| {
+            embedder.embed_documents(chunk)
+        })?,
+        EmbeddingInputType::Query => {
+            // Same query path as `/search` (one text at a time).
+            let mut out = Vec::with_capacity(refs.len());
+            for text in &refs {
+                out.push(embedder.embed_query(text)?);
+            }
+            out
+        }
+    };
     let data = vectors
         .into_iter()
         .enumerate()
@@ -136,18 +153,24 @@ pub fn run_embeddings(embedder: &dyn Embedder, texts: &[String]) -> Result<Embed
     })
 }
 
+/// Validated `/v1/embeddings` payload ready for [`run_embeddings`].
+pub struct ValidatedEmbeddings {
+    pub texts: Vec<String>,
+    pub input_type: EmbeddingInputType,
+}
+
 /// Validate an embeddings request against the served canonical model id.
-///
-/// Returns the flattened input texts on success.
 pub fn validate_embeddings_request(
     served_model: &str,
     req: &EmbeddingsRequest,
-) -> Result<Vec<String>, EmbeddingsValidationError> {
-    if req.model != served_model {
-        return Err(EmbeddingsValidationError::ModelNotFound {
-            requested: req.model.clone(),
-            served: served_model.to_string(),
-        });
+) -> Result<ValidatedEmbeddings, EmbeddingsValidationError> {
+    if let Some(requested) = req.model.as_deref() {
+        if requested != served_model {
+            return Err(EmbeddingsValidationError::ModelNotFound {
+                requested: requested.to_string(),
+                served: served_model.to_string(),
+            });
+        }
     }
     if let Some(fmt) = req.encoding_format.as_deref() {
         if fmt != "float" {
@@ -156,7 +179,16 @@ pub fn validate_embeddings_request(
             )));
         }
     }
-    // Clone input via re-parse path: EmbeddingInput isn't Copy.
+    let input_type = match req.input_type.as_deref() {
+        None => EmbeddingInputType::Raw,
+        Some("query") => EmbeddingInputType::Query,
+        Some("document") => EmbeddingInputType::Document,
+        Some(other) => {
+            return Err(EmbeddingsValidationError::BadRequest(format!(
+                "unsupported input_type '{other}' (expected 'query', 'document', or omit)"
+            )));
+        }
+    };
     let texts = match &req.input {
         crate::protocol::EmbeddingInput::Text(s) => vec![s.clone()],
         crate::protocol::EmbeddingInput::Texts(v) if v.is_empty() => {
@@ -166,7 +198,7 @@ pub fn validate_embeddings_request(
         }
         crate::protocol::EmbeddingInput::Texts(v) => v.clone(),
     };
-    Ok(texts)
+    Ok(ValidatedEmbeddings { texts, input_type })
 }
 
 /// Client-facing validation failure for `/v1/embeddings`.

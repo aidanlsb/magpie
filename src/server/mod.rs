@@ -151,11 +151,15 @@ async fn embeddings_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<EmbeddingsRequest>,
 ) -> Result<Json<EmbeddingsResponse>, ApiError> {
-    let texts = validate_embeddings_request(&state.model, &req).map_err(ApiError::from)?;
+    let validated = validate_embeddings_request(&state.model, &req).map_err(ApiError::from)?;
 
     let resp = tokio::task::spawn_blocking(move || {
         // Stateless: embeddings never touch the SQLite store.
-        run_embeddings(state.embedder.as_ref(), &texts)
+        run_embeddings(
+            state.embedder.as_ref(),
+            &validated.texts,
+            validated.input_type,
+        )
     })
     .await
     .map_err(|e| ApiError::internal(anyhow::anyhow!("embeddings task join error: {e}")))?
@@ -536,6 +540,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embeddings_omitted_model_uses_served() {
+        let embedder: Arc<dyn Embedder> =
+            Arc::new(MockEmbedder::new("google/embeddinggemma-2:256", 8));
+        let state = state_with(embedder, "google/embeddinggemma-2:256");
+        let app = router(state);
+        let body = serde_json::json!({ "input": "hi" });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["model"], "google/embeddinggemma-2:256");
+    }
+
+    #[tokio::test]
+    async fn embeddings_null_model_uses_served() {
+        let state = test_state();
+        let app = router(state);
+        let body = serde_json::json!({ "model": null, "input": "hi" });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["model"], "mock");
+    }
+
+    #[tokio::test]
+    async fn embeddings_matching_model_ok() {
+        let state = test_state();
+        let app = router(state);
+        let body = serde_json::json!({ "model": "mock", "input": "hi" });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await["model"], "mock");
+    }
+
+    #[tokio::test]
     async fn embeddings_model_mismatch_404() {
         let state = test_state();
         let app = router(state);
@@ -582,6 +650,105 @@ mod tests {
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         let text = body_text(res).await;
         assert!(text.contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn embeddings_input_type_query() {
+        let rec = Arc::new(RecordingEmbedder::new("mock"));
+        let state = state_with(Arc::clone(&rec) as Arc<dyn Embedder>, "mock");
+        let app = router(state);
+        let body = serde_json::json!({
+            "input": ["q1", "q2"],
+            "input_type": "query"
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["data"].as_array().unwrap().len(), 2);
+        assert_eq!(*rec.calls.lock().unwrap(), vec!["query", "query"]);
+    }
+
+    #[tokio::test]
+    async fn embeddings_input_type_document() {
+        let rec = Arc::new(RecordingEmbedder::new("mock"));
+        let state = state_with(Arc::clone(&rec) as Arc<dyn Embedder>, "mock");
+        let app = router(state);
+        let body = serde_json::json!({
+            "input": ["d1", "d2"],
+            "input_type": "document"
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(*rec.calls.lock().unwrap(), vec!["documents"]);
+        assert_eq!(
+            rec.texts_seen.lock().unwrap()[0],
+            vec!["d1".to_string(), "d2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn embeddings_input_type_omitted_is_raw() {
+        let rec = Arc::new(RecordingEmbedder::new("mock"));
+        let state = state_with(Arc::clone(&rec) as Arc<dyn Embedder>, "mock");
+        let app = router(state);
+        let body = serde_json::json!({ "input": "verbatim" });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(*rec.calls.lock().unwrap(), vec!["raw"]);
+    }
+
+    #[tokio::test]
+    async fn embeddings_input_type_invalid_400() {
+        let state = test_state();
+        let app = router(state);
+        let body = serde_json::json!({
+            "input": "x",
+            "input_type": "passage"
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/embeddings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(res).await;
+        assert!(text.contains("input_type"));
     }
 
     #[tokio::test]
@@ -811,12 +978,15 @@ mod tests {
     #[test]
     fn embedding_input_roundtrip() {
         let req = EmbeddingsRequest {
-            model: "m".into(),
+            model: Some("m".into()),
             input: EmbeddingInput::Texts(vec!["a".into()]),
             encoding_format: None,
+            input_type: Some("document".into()),
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["input"][0], "a");
+        assert_eq!(v["model"], "m");
+        assert_eq!(v["input_type"], "document");
     }
 
     #[test]

@@ -19,7 +19,8 @@ pub use embed::{
 };
 pub use ops::{run_embeddings, run_search, run_sync};
 pub use protocol::{
-    EmbeddingData, EmbeddingInput, EmbeddingsRequest, EmbeddingsResponse, SearchItem,
-    SearchRequest, SearchResponse, SyncRequest, SyncResponse, UpsertItem, DEFAULT_SEARCH_LIMIT,
+    EmbeddingData, EmbeddingInput, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse,
+    SearchItem, SearchRequest, SearchResponse, SyncRequest, SyncResponse, UpsertItem,
+    DEFAULT_SEARCH_LIMIT,
 };
 pub use store::VectorStore;

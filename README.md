@@ -86,17 +86,31 @@ Blocking embedding runs on `spawn_blocking`; SIGINT/SIGTERM shut the server down
 # Serve EmbeddingGemma 2 truncated to 256 dims
 magpie serve --dim 256
 
+# Verbatim (OpenAI-compatible default): omit model / input_type
 curl -s http://127.0.0.1:8182/v1/embeddings \
   -H 'content-type: application/json' \
   -d '{
-    "model": "google/embeddinggemma-2:256",
     "input": ["title: none | text: hello world", "another passage"]
   }'
+
+# Optional: apply Magpie's document or query prompts
+curl -s http://127.0.0.1:8182/v1/embeddings \
+  -H 'content-type: application/json' \
+  -d '{"input": "search terms", "input_type": "query"}'
 ```
 
-`model` must exactly match the canonical id Magpie is serving (including the `:dim` suffix when `--dim` is set). Short aliases like `embeddinggemma-2` return `404`.
+`model` is optional. When omitted or `null`, Magpie uses the model it is serving. When provided, it must exactly match the canonical served id (including the `:dim` suffix when `--dim` is set); short aliases like `embeddinggemma-2` return `404`. The response always reports the served canonical id.
 
-`/v1/embeddings` embeds each input string **verbatim** — Magpie does not prepend query/document prompts. Callers that need task prompts (for example EmbeddingGemma 2) should include them in the input. `/sync` and `/search` still apply model-appropriate auto-prompting.
+`input_type` is optional:
+
+| Value | Behavior |
+|-------|----------|
+| omitted / `null` | Embed **verbatim** (`embed_raw`) — no auto-prompts (strict OpenAI clients) |
+| `"query"` | Apply the active model's query prompt (same path as `/search`) |
+| `"document"` | Apply the active model's document prompt (same path as `/sync`) |
+| anything else | `400 Bad Request` |
+
+Symmetric models without query/document prompts treat `"query"` / `"document"` as plain embeds (no artificial prefixes). `/sync` and `/search` still auto-prompt as before.
 
 ## JSON protocol
 
@@ -140,7 +154,8 @@ Omit `candidate_ids` (or pass `null`) to search the whole namespace. An empty ar
 {
   "model": "google/embeddinggemma-2:256",
   "input": ["text one", "text two"],
-  "encoding_format": "float"
+  "encoding_format": "float",
+  "input_type": "document"
 }
 ```
 
@@ -154,7 +169,7 @@ Omit `candidate_ids` (or pass `null`) to search the whole namespace. An empty ar
 }
 ```
 
-`input` may be a string or an array of strings. Unsupported `encoding_format` values return `400`. Model mismatch returns `404`.
+`input` may be a string or an array of strings. `model` and `input_type` may be omitted. Unsupported `encoding_format` or `input_type` values return `400`. A provided `model` that does not match the served id returns `404`.
 
 ## Configuration
 
