@@ -11,7 +11,8 @@ use anyhow::Result;
 /// Implementations must return **unit-normalized** `f32` vectors so cosine
 /// similarity reduces to a dot product in the store layer.
 pub trait Embedder: Send + Sync {
-    /// Stable model identifier stored alongside each vector (e.g. `NomicEmbedTextV15Q`).
+    /// Stable model identifier stored alongside each vector
+    /// (e.g. `google/embeddinggemma-2` or `google/embeddinggemma-2:256`).
     fn model_id(&self) -> &str;
 
     /// Embed document / passage texts (apply model-appropriate prefixes).
@@ -27,45 +28,6 @@ pub fn l2_normalize(v: &mut [f32]) {
     if norm > f32::EPSILON {
         for x in v {
             *x /= norm;
-        }
-    }
-}
-
-/// Prefix style for models that expect query/document markers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrefixStyle {
-    None,
-    /// Nomic: `search_query:` / `search_document:`
-    Nomic,
-    /// E5 family: `query: ` / `passage: `
-    E5,
-}
-
-impl PrefixStyle {
-    pub fn for_model_id(model_id: &str) -> Self {
-        let lower = model_id.to_ascii_lowercase();
-        if lower.contains("nomic") {
-            Self::Nomic
-        } else if lower.contains("e5") || lower.contains("multilinguale5") {
-            Self::E5
-        } else {
-            Self::None
-        }
-    }
-
-    pub fn prefix_document(self, text: &str) -> String {
-        match self {
-            Self::None => text.to_string(),
-            Self::Nomic => format!("search_document: {text}"),
-            Self::E5 => format!("passage: {text}"),
-        }
-    }
-
-    pub fn prefix_query(self, text: &str) -> String {
-        match self {
-            Self::None => text.to_string(),
-            Self::Nomic => format!("search_query: {text}"),
-            Self::E5 => format!("query: {text}"),
         }
     }
 }
@@ -123,14 +85,6 @@ mod tests {
         l2_normalize(&mut v);
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn nomic_prefixes() {
-        let p = PrefixStyle::for_model_id("NomicEmbedTextV15Q");
-        assert_eq!(p, PrefixStyle::Nomic);
-        assert!(p.prefix_query("hi").starts_with("search_query:"));
-        assert!(p.prefix_document("doc").starts_with("search_document:"));
     }
 
     #[test]

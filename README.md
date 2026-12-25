@@ -1,6 +1,8 @@
 # Magpie
 
-Local semantic search and embedding for any corpus. One Rust binary, no cloud, no Ollama: `fastembed` loads an ONNX model on first use; SQLite stores unit-normalized vectors; cosine ranking is a plain dot product.
+Local semantic search and embedding for any corpus. One Rust binary, no cloud, no Ollama: `fastembed` runs Google's EmbeddingGemma 2 (270M) on a pure-Rust Candle backend; SQLite stores unit-normalized vectors; cosine ranking is a plain dot product. No ONNX Runtime.
+
+On macOS (Apple Silicon), builds enable Candle Metal automatically and prefer BF16 on the GPU. Elsewhere (and with `--device cpu`) inference uses CPU F32. Never F16 — EmbeddingGemma 2 overflows float16.
 
 ## Install
 
@@ -10,12 +12,12 @@ cargo install --path .
 cargo build --release
 ```
 
-Requires a recent stable Rust (1.85+).
+Requires Rust 1.88+.
 
 ## Quick start
 
 ```bash
-# Download/cache the default model (NomicEmbedTextV15Q) under ~/.cache/magpie
+# Download/cache google/embeddinggemma-2 under ~/.cache/magpie
 magpie setup
 
 # Index chunks (stdin JSON → stdout JSON)
@@ -48,7 +50,7 @@ magpie serve
 | `magpie serve` | HTTP on `127.0.0.1:8182` |
 | `magpie version` | Print version |
 
-Global flags / env (also on subcommands): `--model` / `MAGPIE_MODEL`, `--cache-dir` / `MAGPIE_CACHE_DIR`, `--db` / `MAGPIE_DB`, `--addr` / `MAGPIE_ADDR`.
+Flags / env (on subcommands): `--model` / `MAGPIE_MODEL`, `--dim` / `MAGPIE_DIM`, `--max-length` / `MAGPIE_MAX_LENGTH`, `--device` / `MAGPIE_DEVICE`, `--cache-dir` / `MAGPIE_CACHE_DIR`, `--db` / `MAGPIE_DB`, `--addr` / `MAGPIE_ADDR`.
 
 ## HTTP
 
@@ -100,18 +102,24 @@ Omit `candidate_ids` (or pass `null`) to search the whole namespace. An empty ar
 
 | Variable / flag | Default |
 |-----------------|---------|
-| `MAGPIE_MODEL` / `--model` | `NomicEmbedTextV15Q` |
+| `MAGPIE_MODEL` / `--model` | `google/embeddinggemma-2` |
+| `MAGPIE_DIM` / `--dim` | `768` (Matryoshka; valid `128..=768`) |
+| `MAGPIE_MAX_LENGTH` / `--max-length` | `2048` (valid `1..=8192`; lower = less RAM on 8 GB machines) |
+| `MAGPIE_DEVICE` / `--device` | `auto` (`metal`+BF16 on macOS when available; else CPU F32). Use `cpu` to force CPU. |
 | `MAGPIE_CACHE_DIR` / `--cache-dir` | `$XDG_CACHE_HOME/magpie` or `~/.cache/magpie` |
 | `MAGPIE_DB` / `--db` | `$XDG_DATA_HOME/magpie/magpie.db` or `~/.local/share/magpie/magpie.db` |
 | `MAGPIE_ADDR` / `--addr` | `127.0.0.1:8182` |
 
-Model names are `fastembed` `EmbeddingModel` variants (`NomicEmbedTextV15`, `AllMiniLML6V2`, …). Nomic and E5 models get the usual query/document prefixes automatically.
+`--model` is a Hugging Face repo id. Task prompts use EmbeddingGemma 2's `Document` / `SearchQuery` names from the repo. Stored model ids include the dim when truncated (e.g. `google/embeddinggemma-2:256`), so changing `--dim` triggers a clean re-embed.
+
+Weights land under Magpie's cache directory via `FASTEMBED_CACHE_DIR` (what `fastembed::get_cache_dir()` reads).
 
 ## Design notes
 
 - Embeddings sit behind an `Embedder` trait; CI uses a mock backend (no model download).
 - Vectors are L2-normalized `f32` blobs in SQLite, keyed by `(namespace, id)`.
 - Domain-agnostic: namespaces and IDs are opaque strings chosen by the caller.
+- Pure Candle path: no `ort` / `ort-sys` / ONNX Runtime.
 
 ## License
 

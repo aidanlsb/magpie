@@ -2,7 +2,7 @@
 name = "magpie"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Standalone local semantic search and embedding CLI/HTTP server"
 license = "MIT"
 readme = "README.md"
@@ -13,12 +13,13 @@ categories = ["command-line-utilities", "database"]
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = true, features = ["json"] }
+candle-core = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
-# Prefer rustls so builds need no system OpenSSL.
-fastembed = { version = "8", default-features = false, features = [
-    "ort-download-binaries-rustls-tls",
+# Candle EmbeddingGemma 2 backend — no ONNX Runtime (`ort` / `ort-sys`).
+# rustls keeps model download free of system OpenSSL on Linux and macOS.
+fastembed = { version = "8.1.1", default-features = false, features = [
+    "embeddinggemma-2",
     "hf-hub-rustls-tls",
-    "onig",
 ] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -26,6 +27,14 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Apple Silicon: enable Candle Metal (BF16 fused kernels) automatically.
+[target.'cfg(target_os = "macos")'.dependencies]
+fastembed = { version = "8.1.1", default-features = false, features = [
+    "embeddinggemma-2",
+    "hf-hub-rustls-tls",
+    "metal",
+] }
 
 [dev-dependencies]
 http-body-util = "0.1"

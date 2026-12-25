@@ -11,7 +11,11 @@ env:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -20,7 +24,8 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install build deps
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config cmake g++
 
       - name: Cache cargo
@@ -34,3 +39,11 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - name: Assert no ONNX Runtime
+        run: |
+          if grep -E 'ort-sys|name = "ort"' Cargo.lock; then
+            echo "error: ort / ort-sys must not appear in Cargo.lock" >&2
+            exit 1
+          fi
+          echo "ok: no ort / ort-sys in Cargo.lock"
