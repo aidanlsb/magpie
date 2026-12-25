@@ -26,7 +26,7 @@ jobs:
 
       - name: Install Linux build deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config cmake g++ libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libclang-dev
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -39,21 +39,3 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
-
-      - name: Assert default build has no ONNX Runtime
-        run: |
-          if cargo tree -i ort >/dev/null 2>&1; then
-            echo "error: ort is reachable with default features" >&2
-            cargo tree -i ort
-            exit 1
-          fi
-          if cargo tree -i ort-sys >/dev/null 2>&1; then
-            echo "error: ort-sys is reachable with default features" >&2
-            cargo tree -i ort-sys
-            exit 1
-          fi
-          echo "ok: default feature tree has no ort / ort-sys"
-
-      - name: Check optional onnx feature (Linux)
-        if: runner.os == 'Linux'
-        run: cargo check --features onnx --all-targets

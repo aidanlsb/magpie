@@ -7,45 +7,24 @@ description = "Stateless local embedding CLI and HTTP server"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/aidanlsb/magpie"
-keywords = ["embeddings", "cli", "http", "candle"]
+keywords = ["embeddings", "cli", "http", "llama-cpp"]
 categories = ["command-line-utilities", "science"]
-
-[features]
-default = []
-# Legacy ONNX Runtime models (`ort` / `ort-sys`). Off by default so macOS and
-# Linux builds stay pure-Candle. Enable with `cargo build --features onnx`.
-onnx = ["fastembed/onnx", "fastembed/ort-download-binaries-native-tls"]
 
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = true, features = ["json"] }
-candle-core = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
-# Pure-Rust Candle backends — no ONNX Runtime unless Magpie's `onnx` feature is on.
-# rustls keeps model download free of system OpenSSL on Linux and macOS.
-fastembed = { version = "8.1.1", default-features = false, features = [
-    "embeddinggemma-2",
-    "nomic-v2-moe",
-    "bert-text",
-    "qwen3-text",
-    "hf-hub-rustls-tls",
-] }
+# llama.cpp bindings. No crates.io release up to 0.1.161 knows the EmbeddingGemma 2
+# architecture, so pin the git commit until one does.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "6edb00f", default-features = false }
+hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
+self_cell = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# Apple Silicon: enable Candle Metal (and its Candle backends) automatically.
-[target.'cfg(target_os = "macos")'.dependencies]
-fastembed = { version = "8.1.1", default-features = false, features = [
-    "embeddinggemma-2",
-    "nomic-v2-moe",
-    "bert-text",
-    "qwen3-text",
-    "hf-hub-rustls-tls",
-    "metal",
-] }
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -1,8 +1,8 @@
 # Magpie
 
-Stateless local embeddings. One Rust binary, no cloud, no Ollama: `fastembed` runs pure-Rust Candle backends (default: Google's EmbeddingGemma 2, 270M). OpenAI-compatible `POST /v1/embeddings` over HTTP, plus a matching one-shot CLI. No vector database, no index — Magpie only embeds. No ONNX Runtime unless you opt in.
+Stateless local embeddings. One binary, no cloud, no Ollama: llama.cpp is built in and runs GGUF models (default: Google's EmbeddingGemma 2, 270M, at 8 bits). OpenAI-compatible `POST /v1/embeddings` over HTTP, plus a matching one-shot CLI. No vector database, no index — Magpie only embeds.
 
-On macOS (Apple Silicon), builds enable Candle Metal automatically. EmbeddingGemma 2 uses BF16 on Metal; other Candle models use F32. Force CPU with `--device cpu`.
+On Apple Silicon, inference runs on the GPU through Metal. Force CPU with `--device cpu`.
 
 ## Install
 
@@ -10,17 +10,14 @@ On macOS (Apple Silicon), builds enable Candle Metal automatically. EmbeddingGem
 cargo install --path .
 # or
 cargo build --release
-
-# Optional: legacy ONNX models (pulls ort / ort-sys)
-cargo build --release --features onnx
 ```
 
-Requires Rust 1.88+.
+Requires Rust 1.88+, CMake, a C++ compiler and libclang. On macOS, `xcode-select --install` provides the last two and `brew install cmake` the first. The first build downloads and compiles llama.cpp.
 
 ## Quick start
 
 ```bash
-# Download/cache google/embeddinggemma-2 under ~/.cache/magpie
+# Download/cache EmbeddingGemma 2 (310 MB) under ~/.cache/magpie
 magpie setup
 
 # One-shot embed (stdin JSON → stdout JSON; same shape as POST /v1/embeddings)
@@ -48,14 +45,14 @@ Flags / env (on subcommands): `--model` / `MAGPIE_MODEL`, `--dim` / `MAGPIE_DIM`
 
 Pick by short alias or Hugging Face repo id (`--model` / `MAGPIE_MODEL`):
 
-| Alias | Repo | Backend |
+| Alias | Repo | Weights |
 |-------|------|---------|
-| `embeddinggemma-2` (default) | `google/embeddinggemma-2` | Candle EmbeddingGemma 2 |
-| `nomic-v2-moe` | `nomic-ai/nomic-embed-text-v2-moe` | Candle Nomic v2 MoE |
-| `mxbai-embed-large` | `mixedbread-ai/mxbai-embed-large-v1` | Candle BERT |
-| `qwen3-embedding-0.6b` | `Qwen/Qwen3-Embedding-0.6B` | Candle Qwen3 |
+| `embeddinggemma-2` (default) | `google/embeddinggemma-2` | 8-bit, `ggml-org/embeddinggemma-2-GGUF` |
+| `nomic-v2-moe` | `nomic-ai/nomic-embed-text-v2-moe` | 8-bit, `nomic-ai/nomic-embed-text-v2-moe-GGUF` |
+| `mxbai-embed-large` | `mixedbread-ai/mxbai-embed-large-v1` | 16-bit, same repo |
+| `qwen3-embedding-0.6b` | `Qwen/Qwen3-Embedding-0.6B` | 8-bit, `Qwen/Qwen3-Embedding-0.6B-GGUF` |
 
-Custom repos that look like a known family are routed by name heuristics. With `--features onnx`, fastembed `EmbeddingModel` names (e.g. `NomicEmbedTextV15Q`) are also accepted.
+A custom repo works if its name shows one of these families and it holds a GGUF file. Magpie picks the `Q8_0` file if there is one.
 
 ## HTTP
 
@@ -139,15 +136,15 @@ Symmetric models without query/document prompts treat `"query"` / `"document"` a
 | `MAGPIE_ADDR` / `--addr` | `127.0.0.1:8182` |
 | `MAGPIE_IDLE_UNLOAD` / `--idle-unload` | `10m` (`0` disables; also `30s`, `1h`, …) |
 
-Canonical model ids include the dim when truncated (e.g. `google/embeddinggemma-2:256`). Weights land under Magpie's cache via `FASTEMBED_CACHE_DIR`.
+Canonical model ids include the dim when truncated (e.g. `google/embeddinggemma-2:256`). Weights land under Magpie's cache.
 
 ## Design notes
 
-- Modular registry routes aliases/repos to Candle (or optional ONNX) backends behind an `Embedder` trait.
+- A registry maps aliases and repos to GGUF files. The llama.cpp backend sits behind an `Embedder` trait.
 - `serve` can unload idle weights and reload on the next inference request.
 - `embed` and `POST /v1/embeddings` share the same request/response JSON.
 - CI uses a mock backend (no model download).
-- Default builds: no `ort` / `ort-sys` / ONNX Runtime.
+- `llama-cpp-2` is pinned to a git commit until a crates.io release supports EmbeddingGemma 2.
 
 ## License
 

@@ -12,9 +12,8 @@ pub use config::{
     DEFAULT_MODEL,
 };
 pub use embed::{
-    create_embedder, embed_in_batches, known_aliases, lazy_embedder, resolve_model, BackendKind,
-    CandleEmbedder, Embedder, LazyEmbedder, MockEmbedder, PromptStyle, ResolvedModel,
-    EMBED_SUB_BATCH_SIZE,
+    create_embedder, embed_in_batches, known_aliases, lazy_embedder, resolve_model, Embedder,
+    LazyEmbedder, LlamaEmbedder, MockEmbedder, PromptStyle, ResolvedModel, EMBED_SUB_BATCH_SIZE,
 };
 pub use ops::{
     run_embeddings, validate_embeddings_request, EmbeddingsValidationError, ValidatedEmbeddings,

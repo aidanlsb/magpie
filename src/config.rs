@@ -48,7 +48,7 @@ pub fn parse_idle_unload(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-use crate::embed::{resolve_model, validate_params, ResolvedModel};
+use crate::embed::{resolve_model, ResolvedModel};
 
 /// Default HTTP bind address for `magpie serve`.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8182";
@@ -59,10 +59,10 @@ pub const DEFAULT_MODEL: &str = "google/embeddinggemma-2";
 /// Preferred inference device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevicePref {
-    /// Metal on macOS when available (BF16 for EmbeddingGemma 2); otherwise CPU + F32.
+    /// Metal on Apple Silicon; otherwise CPU.
     #[default]
     Auto,
-    /// Force CPU + F32.
+    /// Force CPU.
     Cpu,
 }
 
@@ -182,6 +182,30 @@ impl Config {
     }
 }
 
+/// Check `dim` and `max_length` against what the model supports.
+fn validate_params(model: &ResolvedModel, dim: Option<usize>, max_length: usize) -> Result<()> {
+    if !(1..=model.max_length_limit).contains(&max_length) {
+        bail!(
+            "max-length must be in 1..={} for {}, got {max_length}",
+            model.max_length_limit,
+            model.repo_id
+        );
+    }
+    match (dim, model.dim) {
+        (Some(d), Some(support)) if !(support.min..=support.max).contains(&d) => bail!(
+            "dim must be in {}..={} for {}, got {d}",
+            support.min,
+            support.max,
+            model.repo_id
+        ),
+        (Some(_), None) => bail!(
+            "model {} does not support --dim / MAGPIE_DIM (Matryoshka)",
+            model.repo_id
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn default_cache_dir() -> PathBuf {
     if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("magpie");
@@ -198,14 +222,12 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::BackendKind;
 
     #[test]
     fn default_model_resolves() {
         let cfg = Config::resolve(None, None, None, None, None, None).unwrap();
         assert_eq!(cfg.model.repo_id, DEFAULT_MODEL);
         assert_eq!(cfg.model_id, DEFAULT_MODEL);
-        assert_eq!(cfg.model.backend, BackendKind::EmbeddingGemma2);
         assert_eq!(cfg.dim, None);
         assert_eq!(cfg.max_length, 2048);
         assert_eq!(cfg.device, DevicePref::Auto);
