@@ -142,7 +142,7 @@ async fn http_health_and_embeddings() {
     // Alias must not match the canonical served id.
     let app = router(state);
     let body = serde_json::json!({
-        "model": "embeddinggemma-2",
+        "model": "qwen3-embedding-0.6b",
         "input": "x"
     });
     let res = app

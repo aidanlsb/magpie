@@ -53,8 +53,8 @@ use crate::embed::{resolve_model, ResolvedModel};
 /// Default HTTP bind address for `magpie serve`.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8182";
 
-/// Default Hugging Face repo / alias for EmbeddingGemma 2 (270M text tower).
-pub const DEFAULT_MODEL: &str = "google/embeddinggemma-2";
+/// Default Hugging Face repo for Qwen3 Embedding 0.6B.
+pub const DEFAULT_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
 
 /// Preferred inference device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -229,21 +229,22 @@ mod tests {
         assert_eq!(cfg.model.repo_id, DEFAULT_MODEL);
         assert_eq!(cfg.model_id, DEFAULT_MODEL);
         assert_eq!(cfg.dim, None);
-        assert_eq!(cfg.max_length, 2048);
+        assert_eq!(cfg.max_length, 512);
         assert_eq!(cfg.device, DevicePref::Auto);
         assert_eq!(cfg.addr, DEFAULT_ADDR);
     }
 
     #[test]
     fn alias_resolves() {
-        let cfg = Config::resolve(Some("embeddinggemma-2"), None, None, None, None, None).unwrap();
-        assert_eq!(cfg.model.repo_id, "google/embeddinggemma-2");
+        let cfg =
+            Config::resolve(Some("qwen3-embedding-0.6b"), None, None, None, None, None).unwrap();
+        assert_eq!(cfg.model.repo_id, "Qwen/Qwen3-Embedding-0.6B");
     }
 
     #[test]
     fn truncated_dim_enters_model_id() {
         let cfg = Config::resolve(
-            Some("google/embeddinggemma-2"),
+            Some("Qwen/Qwen3-Embedding-0.6B"),
             Some(256),
             None,
             None,
@@ -251,13 +252,13 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(cfg.model_id, "google/embeddinggemma-2:256");
+        assert_eq!(cfg.model_id, "Qwen/Qwen3-Embedding-0.6B:256");
         assert_eq!(cfg.dim, Some(256));
     }
 
     #[test]
-    fn rejects_invalid_dim_for_gemma() {
-        let err = Config::resolve(None, Some(64), None, None, None, None).unwrap_err();
+    fn rejects_invalid_dim_for_qwen() {
+        let err = Config::resolve(None, Some(2048), None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("dim must be"));
     }
 
@@ -290,6 +291,13 @@ mod tests {
     fn unknown_model_errors() {
         let err = Config::resolve(Some("NotARealModel"), None, None, None, None, None).unwrap_err();
         assert!(err.to_string().contains("unknown model"));
+    }
+
+    #[test]
+    fn embeddinggemma2_unavailable() {
+        let err =
+            Config::resolve(Some("embeddinggemma-2"), None, None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("EmbeddingGemma 2 is unavailable"));
     }
 
     #[test]
