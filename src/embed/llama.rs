@@ -129,7 +129,13 @@ impl Embedder for LlamaEmbedder {
 /// llama.cpp's process-wide state. It can only be initialized once.
 fn backend() -> &'static LlamaBackend {
     static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
-    BACKEND.get_or_init(|| LlamaBackend::init().expect("only initialized here"))
+    BACKEND.get_or_init(|| {
+        // Route llama.cpp / ggml C++ logs into tracing before any backend or
+        // Metal init, so they do not flood stderr. Magpie's default EnvFilter
+        // keeps `llama-cpp-2` at error; raise it with RUST_LOG when debugging.
+        llama_cpp_2::send_logs_to_tracing(llama_cpp_2::LogOptions::default());
+        LlamaBackend::init().expect("only initialized here")
+    })
 }
 
 /// Qwen3's own tokenizer composes accents (`e` + `´` to `é`) first. llama.cpp's does not.
