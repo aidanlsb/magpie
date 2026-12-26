@@ -28,6 +28,9 @@ pub trait Embedder: Send + Sync {
     /// (e.g. `google/embeddinggemma-2` or `google/embeddinggemma-2:256`).
     fn model_id(&self) -> &str;
 
+    /// Length of the vectors this embedder returns. May load the model.
+    fn dimensions(&self) -> Result<usize>;
+
     /// Embed document / passage texts (apply model-appropriate prefixes).
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 
@@ -129,6 +132,10 @@ impl MockEmbedder {
 impl Embedder for MockEmbedder {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn dimensions(&self) -> Result<usize> {
+        Ok(self.dims)
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {

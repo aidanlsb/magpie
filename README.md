@@ -92,9 +92,26 @@ echo '{"input": "search terms", "input_type": "query"}' | magpie embed
 | `input` | string or non-empty array of strings (required) |
 | `model` | optional; omit/`null` → served model. If set, must **exactly** match the canonical served id (including `:dim`). Aliases like `embeddinggemma-2` → `404` / CLI error |
 | `input_type` | omit/`null` → verbatim (`embed_raw`); `"query"` / `"document"` → model prompts; anything else → `400` |
-| `encoding_format` | omit or `"float"` only; other values → `400` |
+| `encoding_format` | omit or `"float"` → array of numbers; `"base64"` → little-endian `f32` bytes in base64; other values → `400` |
+| `dimensions` | optional; must equal the served vector size, else `400`. Choose the size with `--dim` |
+| `user` | accepted and ignored |
+
+Any other field is an error, and so are token arrays in `input`. The response has no `usage`. HTTP errors use OpenAI's JSON shape: `{"error": {"message", "type", "param", "code"}}`.
 
 Symmetric models without query/document prompts treat `"query"` / `"document"` as plain embeds. The response always reports the served canonical id.
+
+### OpenAI Python client
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8182/v1", api_key="unused")
+client.embeddings.create(
+    model="google/embeddinggemma-2",
+    input="search terms",
+    extra_body={"input_type": "query"},  # omit to embed verbatim
+)
+```
 
 ### Example
 

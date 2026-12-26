@@ -7,8 +7,10 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use magpie::cli::embed_once;
 use magpie::embed::{Embedder, MockEmbedder, EMBED_SUB_BATCH_SIZE};
-use magpie::ops::run_embeddings;
-use magpie::protocol::{EmbeddingInput, EmbeddingInputType, EmbeddingsRequest};
+use magpie::ops::{run_embeddings, ValidatedEmbeddings};
+use magpie::protocol::{
+    EmbeddingInput, EmbeddingInputType, EmbeddingVector, EmbeddingsRequest, EncodingFormat,
+};
 use magpie::server::{router, AppState};
 use tower::ServiceExt;
 
@@ -24,6 +26,8 @@ fn cli_embed_matches_http_shape() {
         input: EmbeddingInput::Texts(vec!["alpha".into(), "beta".into()]),
         encoding_format: Some("float".into()),
         input_type: Some("document".into()),
+        dimensions: None,
+        user: None,
     };
     let resp = embed_once("integration-mock", &embedder, &req).unwrap();
     assert_eq!(resp.object, "list");
@@ -31,7 +35,7 @@ fn cli_embed_matches_http_shape() {
     assert_eq!(resp.data.len(), 2);
     assert_eq!(resp.data[0].index, 0);
     assert_eq!(resp.data[1].index, 1);
-    assert!(!resp.data[0].embedding.is_empty());
+    assert!(matches!(&resp.data[0].embedding, EmbeddingVector::Float(v) if v.len() == 32));
 }
 
 #[test]
@@ -42,6 +46,8 @@ fn cli_embed_model_mismatch() {
         input: EmbeddingInput::Text("x".into()),
         encoding_format: None,
         input_type: None,
+        dimensions: None,
+        user: None,
     };
     let err = embed_once("integration-mock", &embedder, &req).unwrap_err();
     assert!(err.to_string().contains("not found"));
@@ -56,6 +62,8 @@ fn cli_embed_input_types() {
             input: EmbeddingInput::Text("hello".into()),
             encoding_format: None,
             input_type: input_type.map(str::to_string),
+            dimensions: None,
+            user: None,
         };
         let resp = embed_once("integration-mock", &embedder, &req).unwrap();
         assert_eq!(resp.data.len(), 1);
@@ -67,7 +75,16 @@ fn embeddings_sub_batch_preserves_order() {
     let embedder = mock();
     let n = EMBED_SUB_BATCH_SIZE + 3;
     let texts: Vec<String> = (0..n).map(|i| format!("item-{i}")).collect();
-    let resp = run_embeddings(&embedder, &texts, EmbeddingInputType::Raw).unwrap();
+    let resp = run_embeddings(
+        &embedder,
+        &ValidatedEmbeddings {
+            texts,
+            input_type: EmbeddingInputType::Raw,
+            encoding_format: EncodingFormat::Float,
+            dimensions: None,
+        },
+    )
+    .unwrap();
     assert_eq!(resp.data.len(), n);
     for (i, row) in resp.data.iter().enumerate() {
         assert_eq!(row.index, i);

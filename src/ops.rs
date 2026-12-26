@@ -3,19 +3,31 @@
 use anyhow::Result;
 
 use crate::embed::{embed_in_batches, Embedder, EMBED_SUB_BATCH_SIZE};
-use crate::protocol::{EmbeddingData, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse};
+use crate::protocol::{
+    EmbeddingData, EmbeddingInputType, EmbeddingVector, EmbeddingsRequest, EmbeddingsResponse,
+    EncodingFormat,
+};
 
 /// OpenAI-compatible embeddings in bounded sub-batches.
 ///
-/// Stateless — caller must already have validated `model`, `encoding_format`,
-/// and `input_type`.
+/// Fails with [`EmbeddingsValidationError`] if the request asks for a vector size
+/// other than the served one. Only the loaded model knows its size for certain.
 pub fn run_embeddings(
     embedder: &dyn Embedder,
-    texts: &[String],
-    input_type: EmbeddingInputType,
+    request: &ValidatedEmbeddings,
 ) -> Result<EmbeddingsResponse> {
-    let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-    let vectors = match input_type {
+    if let Some(requested) = request.dimensions {
+        let served = embedder.dimensions()?;
+        if requested != served {
+            return Err(EmbeddingsValidationError::BadRequest(format!(
+                "dimensions {requested} does not match the served size {served}; \
+                 choose the size with --dim / MAGPIE_DIM"
+            ))
+            .into());
+        }
+    }
+    let refs: Vec<&str> = request.texts.iter().map(|s| s.as_str()).collect();
+    let vectors = match request.input_type {
         EmbeddingInputType::Raw => embed_in_batches(&refs, EMBED_SUB_BATCH_SIZE, |chunk| {
             embedder.embed_raw(chunk)
         })?,
@@ -37,7 +49,7 @@ pub fn run_embeddings(
         .map(|(index, embedding)| EmbeddingData {
             object: "embedding".into(),
             index,
-            embedding,
+            embedding: EmbeddingVector::encode(embedding, request.encoding_format),
         })
         .collect();
     Ok(EmbeddingsResponse {
@@ -52,6 +64,8 @@ pub fn run_embeddings(
 pub struct ValidatedEmbeddings {
     pub texts: Vec<String>,
     pub input_type: EmbeddingInputType,
+    pub encoding_format: EncodingFormat,
+    pub dimensions: Option<usize>,
 }
 
 /// Validate an embeddings request against the served canonical model id.
@@ -67,13 +81,15 @@ pub fn validate_embeddings_request(
             });
         }
     }
-    if let Some(fmt) = req.encoding_format.as_deref() {
-        if fmt != "float" {
+    let encoding_format = match req.encoding_format.as_deref() {
+        None | Some("float") => EncodingFormat::Float,
+        Some("base64") => EncodingFormat::Base64,
+        Some(other) => {
             return Err(EmbeddingsValidationError::BadRequest(format!(
-                "unsupported encoding_format '{fmt}' (only 'float' is supported)"
+                "unsupported encoding_format '{other}' (expected 'float' or 'base64')"
             )));
         }
-    }
+    };
     let input_type = match req.input_type.as_deref() {
         None => EmbeddingInputType::Raw,
         Some("query") => EmbeddingInputType::Query,
@@ -93,7 +109,12 @@ pub fn validate_embeddings_request(
         }
         crate::protocol::EmbeddingInput::Texts(v) => v.clone(),
     };
-    Ok(ValidatedEmbeddings { texts, input_type })
+    Ok(ValidatedEmbeddings {
+        texts,
+        input_type,
+        encoding_format,
+        dimensions: req.dimensions,
+    })
 }
 
 /// Client-facing validation failure for embeddings requests.
@@ -154,6 +175,10 @@ mod tests {
             &self.model_id
         }
 
+        fn dimensions(&self) -> Result<usize> {
+            Ok(self.dims)
+        }
+
         fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
             self.calls.lock().unwrap().push("documents");
             self.chunk_sizes.lock().unwrap().push(texts.len());
@@ -172,6 +197,27 @@ mod tests {
         }
     }
 
+    fn request(texts: &[&str], input_type: EmbeddingInputType) -> ValidatedEmbeddings {
+        ValidatedEmbeddings {
+            texts: texts.iter().map(|t| t.to_string()).collect(),
+            input_type,
+            encoding_format: EncodingFormat::Float,
+            dimensions: None,
+        }
+    }
+
+    #[test]
+    fn dimensions_must_match_the_served_size() {
+        let embedder = MockEmbedder::new("mock", 8);
+        let mut req = request(&["a"], EmbeddingInputType::Raw);
+        req.dimensions = Some(8);
+        assert!(run_embeddings(&embedder, &req).is_ok());
+        req.dimensions = Some(4);
+        let err = run_embeddings(&embedder, &req).unwrap_err();
+        assert!(err.is::<EmbeddingsValidationError>());
+        assert!(err.to_string().contains("served size 8"));
+    }
+
     #[test]
     fn validate_omitted_model_and_raw_input_type() {
         let req = EmbeddingsRequest {
@@ -179,6 +225,8 @@ mod tests {
             input: EmbeddingInput::Text("hi".into()),
             encoding_format: None,
             input_type: None,
+            dimensions: None,
+            user: None,
         };
         let v = validate_embeddings_request("served", &req).unwrap();
         assert_eq!(v.texts, vec!["hi"]);
@@ -192,6 +240,8 @@ mod tests {
             input: EmbeddingInput::Text("hi".into()),
             encoding_format: None,
             input_type: None,
+            dimensions: None,
+            user: None,
         };
         let err = validate_embeddings_request("served", &req).unwrap_err();
         assert!(matches!(
@@ -211,6 +261,8 @@ mod tests {
                 input: EmbeddingInput::Texts(vec!["a".into()]),
                 encoding_format: Some("float".into()),
                 input_type: Some(value.into()),
+                dimensions: None,
+                user: None,
             };
             let v = validate_embeddings_request("m", &req).unwrap();
             assert_eq!(v.input_type, expected);
@@ -220,6 +272,8 @@ mod tests {
             input: EmbeddingInput::Text("x".into()),
             encoding_format: None,
             input_type: Some("passage".into()),
+            dimensions: None,
+            user: None,
         };
         assert!(matches!(
             validate_embeddings_request("m", &bad).unwrap_err(),
@@ -230,22 +284,18 @@ mod tests {
     #[test]
     fn run_embeddings_routes_input_types() {
         let rec = RecordingEmbedder::new("mock");
-        let raw = run_embeddings(&rec, &["a".into()], EmbeddingInputType::Raw).unwrap();
+        let raw = run_embeddings(&rec, &request(&["a"], EmbeddingInputType::Raw)).unwrap();
         assert_eq!(raw.model, "mock");
         assert_eq!(raw.data.len(), 1);
         assert_eq!(*rec.calls.lock().unwrap(), vec!["raw"]);
 
-        let doc = run_embeddings(
-            &rec,
-            &["d1".into(), "d2".into()],
-            EmbeddingInputType::Document,
-        )
-        .unwrap();
+        let doc =
+            run_embeddings(&rec, &request(&["d1", "d2"], EmbeddingInputType::Document)).unwrap();
         assert_eq!(doc.data.len(), 2);
         assert!(rec.calls.lock().unwrap().contains(&"documents"));
 
         let query =
-            run_embeddings(&rec, &["q1".into(), "q2".into()], EmbeddingInputType::Query).unwrap();
+            run_embeddings(&rec, &request(&["q1", "q2"], EmbeddingInputType::Query)).unwrap();
         assert_eq!(query.data.len(), 2);
         assert_eq!(query.data[0].index, 0);
         assert_eq!(query.data[1].index, 1);
@@ -256,7 +306,8 @@ mod tests {
         let rec = RecordingEmbedder::new("mock");
         let n = EMBED_SUB_BATCH_SIZE + EMBED_SUB_BATCH_SIZE / 2;
         let texts: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
-        let resp = run_embeddings(&rec, &texts, EmbeddingInputType::Raw).unwrap();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let resp = run_embeddings(&rec, &request(&refs, EmbeddingInputType::Raw)).unwrap();
         assert_eq!(resp.data.len(), n);
         let sizes = rec.chunk_sizes.lock().unwrap().clone();
         assert!(sizes.len() >= 2);

@@ -41,7 +41,8 @@ pub struct LlamaEmbedder {
     session: Mutex<Session>,
     model_id: String,
     prompt: PromptStyle,
-    dim: Option<usize>,
+    /// Output length, after any Matryoshka truncation.
+    dim: usize,
     max_length: usize,
 }
 
@@ -86,7 +87,7 @@ impl LlamaEmbedder {
             session: Mutex::new(session),
             model_id: params.model_id.clone(),
             prompt: params.model.prompt,
-            dim: params.dim,
+            dim: params.dim.unwrap_or(full_dim),
             max_length: params.max_length,
         })
     }
@@ -118,7 +119,7 @@ impl LlamaEmbedder {
                 context.decode(&mut batch).context("llama.cpp inference")?;
                 for seq in 0..count {
                     let mut vector = context.embeddings_seq_ith(seq)?.to_vec();
-                    vector.truncate(self.dim.unwrap_or(vector.len()));
+                    vector.truncate(self.dim);
                     l2_normalize(&mut vector);
                     vectors.push(vector);
                 }
@@ -131,6 +132,10 @@ impl LlamaEmbedder {
 impl Embedder for LlamaEmbedder {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn dimensions(&self) -> Result<usize> {
+        Ok(self.dim)
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
