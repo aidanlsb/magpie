@@ -81,7 +81,7 @@ impl EmbedWorker {
         }
     }
 
-    /// Canonical model id (e.g. `google/embeddinggemma-2:256`).
+    /// Canonical model id (e.g. `Qwen/Qwen3-Embedding-0.6B:256`).
     pub fn model_id(&self) -> &str {
         &self.model_id
     }

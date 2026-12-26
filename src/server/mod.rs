@@ -150,12 +150,12 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    const MODEL: &str = "google/embeddinggemma-2:256";
+    const MODEL: &str = "Qwen/Qwen3-Embedding-0.6B:256";
 
     fn worker() -> Arc<EmbedWorker> {
         Arc::new(EmbedWorker::with_loader(
             MODEL,
-            PromptStyle::EmbeddingGemma2,
+            PromptStyle::Nomic,
             None,
             || Ok(Box::new(MockEmbedder::new(8))),
         ))
@@ -242,8 +242,8 @@ mod tests {
     async fn input_type_selects_the_prompt() {
         for (input_type, embedded) in [
             (json!(null), "hi"),
-            (json!("query"), "task: search result | query: hi"),
-            (json!("document"), "title: none | text: hi"),
+            (json!("query"), "search_query: hi"),
+            (json!("document"), "search_document: hi"),
         ] {
             let body = json!({"input": ["hi", "hi"], "input_type": input_type});
             let (status, json) = post(&worker(), body).await;
@@ -267,7 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_must_be_the_exact_served_id() {
-        for model in ["embeddinggemma-2", "google/embeddinggemma-2"] {
+        for model in ["qwen3-embedding-0.6b", "Qwen/Qwen3-Embedding-0.6B"] {
             let (status, json) = post(&worker(), json!({"model": model, "input": "hi"})).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
             let error = &json["error"];
