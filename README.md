@@ -63,10 +63,10 @@ EmbeddingGemma 2 is not listed: `llama-cpp-2` 0.1.161 cannot load it. It will re
 
 Same JSON contract as `magpie embed`:
 
-- `GET /health` → `{ "status": "ok", "model", "ready" }` (`ready` = weights loaded; never triggers a load)
+- `GET /health` → `{ "status": "ok", "model", "ready" }` (`ready` = weights loaded; answers at once, even during a load, and never triggers one)
 - `POST /v1/embeddings` — OpenAI-compatible embeddings
 
-Blocking work runs on `spawn_blocking`. SIGINT/SIGTERM shut the server down cleanly. Large inputs are embedded in bounded sub-batches of 32 texts.
+Requests take turns on the model, one model call each (up to 16 texts or about 2,048 tokens), so a short query does not wait for a whole bulk request. When too many requests are waiting, new ones get `503`. If a client disconnects, the rest of its request is dropped. SIGINT/SIGTERM shut the server down cleanly.
 
 ```bash
 magpie serve --dim 256
@@ -153,7 +153,7 @@ Weights land under Magpie's cache.
 
 - One wire schema: `magpie embed` and `POST /v1/embeddings` are interchangeable.
 - A registry maps aliases and repos to GGUF files. The llama.cpp backend sits behind an `Embedder` trait.
-- `serve` can unload idle weights and reload on the next inference request.
+- One thread owns the model. It loads the weights, rotates between requests and unloads when idle.
 - CI uses a mock backend (no model download).
 
 ## License

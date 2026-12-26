@@ -6,19 +6,20 @@ pub mod embed;
 pub mod ops;
 pub mod protocol;
 pub mod server;
+pub mod worker;
 
 pub use config::{
     parse_idle_unload, Config, DevicePref, EmbedParams, DEFAULT_ADDR, DEFAULT_IDLE_UNLOAD,
     DEFAULT_MODEL,
 };
 pub use embed::{
-    create_embedder, embed_in_batches, known_aliases, lazy_embedder, resolve_model, Embedder,
-    LazyEmbedder, LlamaEmbedder, MockEmbedder, PromptStyle, ResolvedModel, EMBED_SUB_BATCH_SIZE,
+    known_aliases, resolve_model, Embedder, LlamaEmbedder, MockEmbedder, PromptStyle, ResolvedModel,
 };
 pub use ops::{
-    run_embeddings, validate_embeddings_request, EmbeddingsValidationError, ValidatedEmbeddings,
+    embed_once, embeddings_response, validate_embeddings_request, EmbedError, ValidatedEmbeddings,
 };
 pub use protocol::{
     EmbeddingData, EmbeddingInput, EmbeddingInputType, EmbeddingVector, EmbeddingsRequest,
     EmbeddingsResponse, EncodingFormat, ErrorDetail, ErrorResponse, HealthResponse,
 };
+pub use worker::EmbedWorker;

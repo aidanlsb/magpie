@@ -1,95 +1,27 @@
 //! Embedding backends behind a testable [`Embedder`] trait.
 
-mod lazy;
 mod llama;
 mod registry;
 
-pub use lazy::LazyEmbedder;
 pub use llama::LlamaEmbedder;
 pub use registry::{
     known_aliases, resolve_model, DimSupport, ModelSpec, PromptStyle, ResolvedModel,
 };
 
-use std::time::Duration;
-
 use anyhow::Result;
 
-use crate::config::EmbedParams;
-
-/// Max texts per underlying inference call (keeps peak memory bounded on bulk
-/// `/v1/embeddings` requests).
-pub const EMBED_SUB_BATCH_SIZE: usize = 32;
-
-/// Pluggable embedding backend.
+/// A loaded model.
 ///
 /// Implementations must return **unit-normalized** `f32` vectors.
-pub trait Embedder: Send + Sync {
-    /// Stable canonical model identifier
-    /// (e.g. `Qwen/Qwen3-Embedding-0.6B` or `Qwen/Qwen3-Embedding-0.6B:256`).
-    fn model_id(&self) -> &str;
+pub trait Embedder {
+    /// Length of the vectors this embedder returns.
+    fn dimensions(&self) -> usize;
 
-    /// Length of the vectors this embedder returns. May load the model.
-    fn dimensions(&self) -> Result<usize>;
-
-    /// Embed document / passage texts (apply model-appropriate prefixes).
-    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
-
-    /// Embed a single search query.
-    fn embed_query(&self, text: &str) -> Result<Vec<f32>>;
-
-    /// Embed texts **verbatim** with no query/document prompt insertion.
+    /// Embed the first one or more of `texts` in a single model call, as many as
+    /// fit, and return their vectors in order. `texts` is not empty.
     ///
-    /// Used by OpenAI-compatible `POST /v1/embeddings`. Callers that need task
-    /// prompts must supply them in the input strings.
-    fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
-
-    /// Whether model weights are currently resident (for `/health`).
-    ///
-    /// Default: always loaded. Lazy / idle-unload wrappers override this.
-    fn is_loaded(&self) -> bool {
-        true
-    }
-
-    /// If idle long enough with no in-flight embeds, drop weights. Returns true
-    /// when an unload happened. Default: no-op.
-    fn try_unload_idle(&self, _timeout: Duration) -> bool {
-        false
-    }
-}
-
-/// Run `embed_chunk` over `texts` in bounded sub-batches, preserving order.
-pub fn embed_in_batches(
-    texts: &[&str],
-    batch_size: usize,
-    mut embed_chunk: impl FnMut(&[&str]) -> Result<Vec<Vec<f32>>>,
-) -> Result<Vec<Vec<f32>>> {
-    if texts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let batch_size = batch_size.max(1);
-    let mut out = Vec::with_capacity(texts.len());
-    for chunk in texts.chunks(batch_size) {
-        let part = embed_chunk(chunk)?;
-        if part.len() != chunk.len() {
-            anyhow::bail!(
-                "embedder returned {} vectors for {} texts",
-                part.len(),
-                chunk.len()
-            );
-        }
-        out.extend(part);
-    }
-    Ok(out)
-}
-
-/// Eagerly construct the production embedder for `params` (downloads on first use).
-pub fn create_embedder(params: &EmbedParams) -> Result<Box<dyn Embedder>> {
-    Ok(Box::new(LlamaEmbedder::load(params)?))
-}
-
-/// Construct a lazy production embedder (no download until embed).
-pub fn lazy_embedder(params: EmbedParams) -> LazyEmbedder {
-    LazyEmbedder::new(params)
+    /// Texts are embedded verbatim; the caller has applied any prompt.
+    fn embed_next(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 }
 
 /// L2-normalize a vector in place. No-op for zero vectors.
@@ -105,19 +37,18 @@ pub fn l2_normalize(v: &mut [f32]) {
 /// Deterministic mock embedder for tests (no model download).
 #[derive(Debug, Clone)]
 pub struct MockEmbedder {
-    model_id: String,
     dims: usize,
 }
 
 impl MockEmbedder {
-    pub fn new(model_id: impl Into<String>, dims: usize) -> Self {
-        Self {
-            model_id: model_id.into(),
-            dims: dims.max(1),
-        }
+    /// Most texts per call.
+    pub const CALL_TEXTS: usize = 4;
+
+    pub fn new(dims: usize) -> Self {
+        Self { dims: dims.max(1) }
     }
 
-    fn embed_one(&self, text: &str) -> Vec<f32> {
+    pub fn embed_one(&self, text: &str) -> Vec<f32> {
         let mut v = vec![0.0f32; self.dims];
         for (i, b) in text.bytes().enumerate() {
             let idx = (i + b as usize) % self.dims;
@@ -130,24 +61,16 @@ impl MockEmbedder {
 }
 
 impl Embedder for MockEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
+    fn dimensions(&self) -> usize {
+        self.dims
     }
 
-    fn dimensions(&self) -> Result<usize> {
-        Ok(self.dims)
-    }
-
-    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|t| self.embed_one(t)).collect())
-    }
-
-    fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        Ok(self.embed_one(text))
-    }
-
-    fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|t| self.embed_one(t)).collect())
+    fn embed_next(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .take(Self::CALL_TEXTS)
+            .map(|t| self.embed_one(t))
+            .collect())
     }
 }
 
@@ -161,28 +84,5 @@ mod tests {
         l2_normalize(&mut v);
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn mock_is_deterministic() {
-        let m = MockEmbedder::new("mock", 8);
-        let a = m.embed_query("hello").unwrap();
-        let b = m.embed_query("hello").unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn embed_in_batches_preserves_order_and_chunking() {
-        let owned: Vec<String> = (0..10).map(|i| format!("t{i}")).collect();
-        let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-        let mut sizes = Vec::new();
-        let out = embed_in_batches(&refs, 3, |chunk| {
-            sizes.push(chunk.len());
-            Ok(chunk.iter().map(|t| vec![t.len() as f32]).collect())
-        })
-        .unwrap();
-        assert_eq!(sizes, vec![3, 3, 3, 1]);
-        assert_eq!(out.len(), 10);
-        assert_eq!(out[9][0], 2.0); // "t9".len()
     }
 }

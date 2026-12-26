@@ -9,10 +9,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::config::{parse_idle_unload, Config, DEFAULT_ADDR, DEFAULT_IDLE_UNLOAD, DEFAULT_MODEL};
-use crate::embed::{lazy_embedder, Embedder, LazyEmbedder};
-use crate::ops::{run_embeddings, validate_embeddings_request, EmbeddingsValidationError};
-use crate::protocol::EmbeddingsRequest;
-use crate::server::{self, AppState};
+use crate::ops::{embed_once, ValidatedEmbeddings};
+use crate::protocol::{EmbeddingInputType, EmbeddingsRequest, EncodingFormat};
+use crate::server;
+use crate::worker::EmbedWorker;
 
 /// Magpie — stateless Unix-style local embedding CLI and HTTP server.
 #[derive(Debug, Parser)]
@@ -141,10 +141,14 @@ fn cmd_setup(
         cfg.cache_dir.display()
     );
     eprintln!("loading model (download on first use)…");
-    let embedder = lazy_embedder(cfg.embed_params());
-    embedder.warm()?;
-    let _ = embedder.embed_query("magpie setup probe")?;
-    eprintln!("ok: model {} ready", embedder.model_id());
+    let worker = EmbedWorker::new(cfg.embed_params(), None);
+    worker.embed_blocking(&ValidatedEmbeddings {
+        texts: vec!["magpie setup probe".into()],
+        input_type: EmbeddingInputType::Query,
+        encoding_format: EncodingFormat::Float,
+        dimensions: None,
+    })?;
+    eprintln!("ok: model {} ready", worker.model_id());
     Ok(())
 }
 
@@ -158,16 +162,10 @@ fn cmd_embed(
     let cfg = Config::resolve(Some(model), dim, max_length, Some(device), cache_dir, None)?;
     cfg.ensure_dirs()?;
     let req: EmbeddingsRequest = read_json_stdin().context("parse embeddings request JSON")?;
-    let validated = validate_embeddings_request(&cfg.model_id, &req).map_err(cli_validation_err)?;
-    let embedder = lazy_embedder(cfg.embed_params());
-    let resp = run_embeddings(&embedder, &validated)?;
+    let worker = EmbedWorker::new(cfg.embed_params(), None);
+    let resp = embed_once(&worker, &req)?;
     write_json_stdout(&resp)?;
     Ok(())
-}
-
-fn cli_validation_err(err: EmbeddingsValidationError) -> anyhow::Error {
-    // Mirror HTTP semantics: model mismatch ~404, other validation ~400.
-    anyhow::Error::msg(err.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,26 +202,18 @@ async fn cmd_serve(
         }
     );
 
-    let embedder = LazyEmbedder::new(cfg.embed_params());
+    let worker = EmbedWorker::new(cfg.embed_params(), idle_enabled.then_some(idle));
     if idle_enabled {
         eprintln!("model loads lazily on first /v1/embeddings request");
     } else {
         eprintln!("loading embedding model…");
-        embedder.warm()?;
+        worker.warm().await?;
     }
-    let model_id = embedder.model_id().to_string();
-
-    let state = Arc::new(AppState {
-        embedder: Arc::new(embedder),
-        model: model_id,
-    });
-
     let sock: SocketAddr = cfg
         .addr
         .parse()
         .with_context(|| format!("invalid bind address '{}'", cfg.addr))?;
-    let idle_opt = if idle_enabled { Some(idle) } else { None };
-    server::serve(sock, state, idle_opt).await
+    server::serve(sock, Arc::new(worker)).await
 }
 
 fn read_json_stdin<T: serde::de::DeserializeOwned>() -> Result<T> {
@@ -240,71 +230,9 @@ fn write_json_stdout<T: serde::Serialize>(value: &T) -> Result<()> {
     Ok(())
 }
 
-/// One-shot embed path shared by CLI tests (same validation + response as `magpie embed`).
-pub fn embed_once(
-    served_model: &str,
-    embedder: &dyn Embedder,
-    req: &EmbeddingsRequest,
-) -> Result<crate::protocol::EmbeddingsResponse> {
-    let validated = validate_embeddings_request(served_model, req).map_err(cli_validation_err)?;
-    run_embeddings(embedder, &validated)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::MockEmbedder;
-    use crate::protocol::{EmbeddingInput, EmbeddingVector};
-
-    #[test]
-    fn embed_cli_json_roundtrip() {
-        let embedder = MockEmbedder::new("mock", 8);
-        let req: EmbeddingsRequest = serde_json::from_str(
-            r#"{
-                "input": ["hello", "world"],
-                "input_type": "document"
-            }"#,
-        )
-        .unwrap();
-        let resp = embed_once("mock", &embedder, &req).unwrap();
-        let out = serde_json::to_string(&resp).unwrap();
-        assert!(out.contains("\"object\":\"list\""));
-        assert!(out.contains("\"model\":\"mock\""));
-        assert_eq!(resp.data.len(), 2);
-        assert_eq!(resp.data[0].index, 0);
-        assert_eq!(resp.data[1].index, 1);
-    }
-
-    #[test]
-    fn embed_cli_model_mismatch() {
-        let embedder = MockEmbedder::new("mock", 8);
-        let req = EmbeddingsRequest {
-            model: Some("qwen3-embedding-0.6b".into()),
-            input: EmbeddingInput::Text("hi".into()),
-            encoding_format: None,
-            input_type: None,
-            dimensions: None,
-            user: None,
-        };
-        let err = embed_once("mock", &embedder, &req).unwrap_err();
-        assert!(err.to_string().contains("not found"));
-    }
-
-    #[test]
-    fn embed_cli_input_type_query() {
-        let embedder = MockEmbedder::new("mock", 8);
-        let req = EmbeddingsRequest {
-            model: Some("mock".into()),
-            input: EmbeddingInput::Texts(vec!["q".into()]),
-            encoding_format: Some("float".into()),
-            input_type: Some("query".into()),
-            dimensions: None,
-            user: None,
-        };
-        let resp = embed_once("mock", &embedder, &req).unwrap();
-        assert_eq!(resp.data.len(), 1);
-        assert!(matches!(&resp.data[0].embedding, EmbeddingVector::Float(v) if v.len() == 8));
-    }
 
     #[test]
     fn parse_idle_unload_default() {

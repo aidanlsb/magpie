@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use hf_hub::api::sync::ApiBuilder;
@@ -21,7 +21,8 @@ use super::registry::{PromptStyle, ResolvedModel};
 use super::{l2_normalize, Embedder};
 use crate::config::{DevicePref, EmbedParams};
 
-/// Tokens per llama.cpp call, shared by all texts in the call. Raised to
+/// Tokens per llama.cpp call, shared by all texts in the call. This also bounds how
+/// long other requests wait for their turn. Raised to
 /// `max_length` when that is larger, because a text cannot span two calls.
 const BATCH_TOKENS: usize = 2048;
 /// Most texts per llama.cpp call.
@@ -38,8 +39,7 @@ self_cell!(
 
 /// Production embedder for one resolved model.
 pub struct LlamaEmbedder {
-    session: Mutex<Session>,
-    model_id: String,
+    session: Session,
     prompt: PromptStyle,
     /// Output length, after any Matryoshka truncation.
     dim: usize,
@@ -84,76 +84,45 @@ impl LlamaEmbedder {
             .context("create llama.cpp context")?;
 
         Ok(Self {
-            session: Mutex::new(session),
-            model_id: params.model_id.clone(),
+            session,
             prompt: params.model.prompt,
             dim: params.dim.unwrap_or(full_dim),
             max_length: params.max_length,
         })
     }
-
-    fn embed(&self, texts: &[impl AsRef<str>]) -> Result<Vec<Vec<f32>>> {
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| anyhow::anyhow!("embedder mutex poisoned"))?;
-        session.with_dependent_mut(|model, context| {
-            let tokenized = texts
-                .iter()
-                .map(|text| {
-                    let text = normalize_text(self.prompt, text.as_ref());
-                    tokenize(model, &text, self.max_length)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let lengths: Vec<usize> = tokenized.iter().map(Vec::len).collect();
-
-            let mut batch = LlamaBatch::new(context.n_batch() as usize, 1);
-            let mut vectors = Vec::with_capacity(texts.len());
-            for range in pack(&lengths, context.n_batch() as usize, BATCH_TEXTS) {
-                batch.clear();
-                let count = range.len() as i32;
-                for (seq, tokens) in (0..).zip(&tokenized[range]) {
-                    batch.add_sequence(tokens, seq, true)?;
-                }
-                context.clear_kv_cache();
-                context.decode(&mut batch).context("llama.cpp inference")?;
-                for seq in 0..count {
-                    let mut vector = context.embeddings_seq_ith(seq)?.to_vec();
-                    vector.truncate(self.dim);
-                    l2_normalize(&mut vector);
-                    vectors.push(vector);
-                }
-            }
-            Ok(vectors)
-        })
-    }
 }
 
 impl Embedder for LlamaEmbedder {
-    fn model_id(&self) -> &str {
-        &self.model_id
+    fn dimensions(&self) -> usize {
+        self.dim
     }
 
-    fn dimensions(&self) -> Result<usize> {
-        Ok(self.dim)
-    }
-
-    fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let prompted: Vec<String> = texts
-            .iter()
-            .map(|text| self.prompt.prefix_document(text))
-            .collect();
-        self.embed(&prompted)
-    }
-
-    fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
-        self.embed(&[self.prompt.prefix_query(text)])?
-            .pop()
-            .context("embedder returned no vector")
-    }
-
-    fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        self.embed(texts)
+    fn embed_next(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let (prompt, dim, max_length) = (self.prompt, self.dim, self.max_length);
+        self.session.with_dependent_mut(|model, context| {
+            let max_tokens = context.n_batch() as usize;
+            let mut batch = LlamaBatch::new(max_tokens, 1);
+            let (mut count, mut used) = (0, 0);
+            for text in texts.iter().take(BATCH_TEXTS) {
+                let tokens = tokenize(model, &normalize_text(prompt, text), max_length)?;
+                used += tokens.len();
+                if count > 0 && used > max_tokens {
+                    break;
+                }
+                batch.add_sequence(&tokens, count, true)?;
+                count += 1;
+            }
+            context.clear_kv_cache();
+            context.decode(&mut batch).context("llama.cpp inference")?;
+            (0..count)
+                .map(|seq| {
+                    let mut vector = context.embeddings_seq_ith(seq)?.to_vec();
+                    vector.truncate(dim);
+                    l2_normalize(&mut vector);
+                    Ok(vector)
+                })
+                .collect()
+        })
     }
 }
 
@@ -197,23 +166,6 @@ fn truncate<T: Copy + PartialEq>(mut tokens: Vec<T>, wrapper: &[T], max_length: 
         *last = closing;
     }
     tokens
-}
-
-/// Split consecutive texts into calls of at most `max_tokens` tokens and `max_texts` texts.
-fn pack(lengths: &[usize], max_tokens: usize, max_texts: usize) -> Vec<std::ops::Range<usize>> {
-    let mut ranges = Vec::new();
-    let (mut start, mut used) = (0, 0);
-    for (i, &length) in lengths.iter().enumerate() {
-        if i > start && (used + length > max_tokens || i - start == max_texts) {
-            ranges.push(start..i);
-            (start, used) = (i, 0);
-        }
-        used += length;
-    }
-    if start < lengths.len() {
-        ranges.push(start..lengths.len());
-    }
-    ranges
 }
 
 /// Path to the model's GGUF file, downloading it on first use.
@@ -286,14 +238,6 @@ mod tests {
             normalize_text(PromptStyle::None, "cafe\u{301}"),
             "cafe\u{301}"
         );
-    }
-
-    #[test]
-    fn pack_respects_token_and_text_limits() {
-        assert_eq!(pack(&[5, 5, 5], 10, 8), vec![0..2, 2..3]);
-        assert_eq!(pack(&[1, 1, 1], 10, 2), vec![0..2, 2..3]);
-        assert_eq!(pack(&[10, 1], 10, 8), vec![0..1, 1..2]);
-        assert!(pack(&[], 10, 8).is_empty());
     }
 
     #[test]

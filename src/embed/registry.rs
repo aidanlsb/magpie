@@ -2,6 +2,8 @@
 
 use anyhow::{bail, Result};
 
+use crate::protocol::EmbeddingInputType;
+
 /// How to prepare query / document text before embedding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptStyle {
@@ -14,6 +16,15 @@ pub enum PromptStyle {
 }
 
 impl PromptStyle {
+    /// Prepare `text` for embedding as `input_type`.
+    pub fn apply(self, input_type: EmbeddingInputType, text: &str) -> String {
+        match input_type {
+            EmbeddingInputType::Raw => text.to_string(),
+            EmbeddingInputType::Document => self.prefix_document(text),
+            EmbeddingInputType::Query => self.prefix_query(text),
+        }
+    }
+
     pub fn prefix_document(self, text: &str) -> String {
         match self {
             Self::Qwen3 | Self::None => text.to_string(),
