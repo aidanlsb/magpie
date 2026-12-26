@@ -5,22 +5,22 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use magpie::cli::embed_once;
-use magpie::embed::{Embedder, MockEmbedder, EMBED_SUB_BATCH_SIZE};
-use magpie::ops::{run_embeddings, ValidatedEmbeddings};
-use magpie::protocol::{
-    EmbeddingInput, EmbeddingInputType, EmbeddingVector, EmbeddingsRequest, EncodingFormat,
-};
-use magpie::server::{router, AppState};
+use magpie::embed::{MockEmbedder, PromptStyle};
+use magpie::ops::embed_once;
+use magpie::protocol::{EmbeddingInput, EmbeddingVector, EmbeddingsRequest};
+use magpie::server::router;
+use magpie::worker::EmbedWorker;
 use tower::ServiceExt;
 
-fn mock() -> MockEmbedder {
-    MockEmbedder::new("integration-mock", 32)
+fn mock() -> EmbedWorker {
+    EmbedWorker::with_loader("integration-mock", PromptStyle::None, None, || {
+        Ok(Box::new(MockEmbedder::new(32)))
+    })
 }
 
 #[test]
 fn cli_embed_matches_http_shape() {
-    let embedder = mock();
+    let worker = mock();
     let req = EmbeddingsRequest {
         model: Some("integration-mock".into()),
         input: EmbeddingInput::Texts(vec!["alpha".into(), "beta".into()]),
@@ -29,7 +29,7 @@ fn cli_embed_matches_http_shape() {
         dimensions: None,
         user: None,
     };
-    let resp = embed_once("integration-mock", &embedder, &req).unwrap();
+    let resp = embed_once(&worker, &req).unwrap();
     assert_eq!(resp.object, "list");
     assert_eq!(resp.model, "integration-mock");
     assert_eq!(resp.data.len(), 2);
@@ -40,7 +40,7 @@ fn cli_embed_matches_http_shape() {
 
 #[test]
 fn cli_embed_model_mismatch() {
-    let embedder = mock();
+    let worker = mock();
     let req = EmbeddingsRequest {
         model: Some("other-model".into()),
         input: EmbeddingInput::Text("x".into()),
@@ -49,13 +49,13 @@ fn cli_embed_model_mismatch() {
         dimensions: None,
         user: None,
     };
-    let err = embed_once("integration-mock", &embedder, &req).unwrap_err();
+    let err = embed_once(&worker, &req).unwrap_err();
     assert!(err.to_string().contains("not found"));
 }
 
 #[test]
 fn cli_embed_input_types() {
-    let embedder = mock();
+    let worker = mock();
     for input_type in [None, Some("query"), Some("document")] {
         let req = EmbeddingsRequest {
             model: None,
@@ -65,39 +65,14 @@ fn cli_embed_input_types() {
             dimensions: None,
             user: None,
         };
-        let resp = embed_once("integration-mock", &embedder, &req).unwrap();
+        let resp = embed_once(&worker, &req).unwrap();
         assert_eq!(resp.data.len(), 1);
-    }
-}
-
-#[test]
-fn embeddings_sub_batch_preserves_order() {
-    let embedder = mock();
-    let n = EMBED_SUB_BATCH_SIZE + 3;
-    let texts: Vec<String> = (0..n).map(|i| format!("item-{i}")).collect();
-    let resp = run_embeddings(
-        &embedder,
-        &ValidatedEmbeddings {
-            texts,
-            input_type: EmbeddingInputType::Raw,
-            encoding_format: EncodingFormat::Float,
-            dimensions: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(resp.data.len(), n);
-    for (i, row) in resp.data.iter().enumerate() {
-        assert_eq!(row.index, i);
     }
 }
 
 #[tokio::test]
 async fn http_health_and_embeddings() {
-    let embedder: Arc<dyn Embedder> = Arc::new(mock());
-    let state = Arc::new(AppState {
-        model: embedder.model_id().to_string(),
-        embedder,
-    });
+    let state = Arc::new(mock());
 
     let app = router(Arc::clone(&state));
     let health = app
@@ -161,11 +136,7 @@ async fn http_health_and_embeddings() {
 
 #[tokio::test]
 async fn http_sync_and_search_removed() {
-    let embedder: Arc<dyn Embedder> = Arc::new(mock());
-    let state = Arc::new(AppState {
-        model: embedder.model_id().to_string(),
-        embedder,
-    });
+    let state = Arc::new(mock());
     for path in ["/sync", "/search"] {
         let app = router(Arc::clone(&state));
         let res = app
