@@ -127,6 +127,10 @@ impl Embedder for LazyEmbedder {
         &self.model_id
     }
 
+    fn dimensions(&self) -> Result<usize> {
+        self.acquire()?.get().dimensions()
+    }
+
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -220,6 +224,10 @@ impl TestingLazyEmbedder {
 impl Embedder for TestingLazyEmbedder {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn dimensions(&self) -> Result<usize> {
+        self.acquire()?.get().dimensions()
     }
 
     fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {

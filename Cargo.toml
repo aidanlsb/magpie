@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "science"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 axum = { version = "0.8", default-features = true, features = ["json"] }
 clap = { version = "4", features = ["derive", "env"] }
 # EmbeddingGemma 2 needs a newer llama.cpp than 0.1.161 ships; Magpie defaults

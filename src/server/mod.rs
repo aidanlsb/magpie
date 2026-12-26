@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -14,7 +15,9 @@ use tracing::info;
 
 use crate::embed::Embedder;
 use crate::ops::{run_embeddings, validate_embeddings_request, EmbeddingsValidationError};
-use crate::protocol::{EmbeddingsRequest, EmbeddingsResponse, HealthResponse};
+use crate::protocol::{
+    EmbeddingsRequest, EmbeddingsResponse, ErrorDetail, ErrorResponse, HealthResponse,
+};
 
 /// Shared application state for the HTTP server.
 pub struct AppState {
@@ -104,20 +107,16 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
 
 async fn embeddings_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<EmbeddingsRequest>,
+    req: Result<Json<EmbeddingsRequest>, JsonRejection>,
 ) -> Result<Json<EmbeddingsResponse>, ApiError> {
+    let Json(req) = req?;
     let validated = validate_embeddings_request(&state.model, &req).map_err(ApiError::from)?;
 
-    let resp = tokio::task::spawn_blocking(move || {
-        run_embeddings(
-            state.embedder.as_ref(),
-            &validated.texts,
-            validated.input_type,
-        )
-    })
-    .await
-    .map_err(|e| ApiError::internal(anyhow::anyhow!("embeddings task join error: {e}")))?
-    .map_err(ApiError::from_embed_or_internal)?;
+    let resp =
+        tokio::task::spawn_blocking(move || run_embeddings(state.embedder.as_ref(), &validated))
+            .await
+            .map_err(|e| ApiError::internal(anyhow::anyhow!("embeddings task join error: {e}")))?
+            .map_err(ApiError::from_embed_or_internal)?;
 
     Ok(Json(resp))
 }
@@ -152,6 +151,10 @@ impl ApiError {
 
     /// Map provider/runtime failures: tokenizer-ish → 400, else 500.
     fn from_embed_or_internal(err: anyhow::Error) -> Self {
+        let err = match err.downcast::<EmbeddingsValidationError>() {
+            Ok(invalid) => return invalid.into(),
+            Err(err) => err,
+        };
         let msg = format!("{err:#}");
         let lower = msg.to_ascii_lowercase();
         if lower.contains("tokenize")
@@ -172,6 +175,15 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<JsonRejection> for ApiError {
+    fn from(value: JsonRejection) -> Self {
+        Self {
+            status: value.status(),
+            message: value.body_text(),
+        }
+    }
+}
+
 impl From<EmbeddingsValidationError> for ApiError {
     fn from(value: EmbeddingsValidationError) -> Self {
         match value {
@@ -184,7 +196,21 @@ impl From<EmbeddingsValidationError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         tracing::error!("request failed ({}): {}", self.status, self.message);
-        (self.status, self.message).into_response()
+        let kind = if self.status.is_client_error() {
+            "invalid_request_error"
+        } else {
+            "server_error"
+        };
+        let code = (self.status == StatusCode::NOT_FOUND).then(|| "model_not_found".into());
+        let body = ErrorResponse {
+            error: ErrorDetail {
+                message: self.message,
+                kind: kind.into(),
+                param: None,
+                code,
+            },
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -261,6 +287,10 @@ mod tests {
     impl Embedder for RecordingEmbedder {
         fn model_id(&self) -> &str {
             &self.model_id
+        }
+
+        fn dimensions(&self) -> Result<usize, anyhow::Error> {
+            Ok(self.dims)
         }
 
         fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, anyhow::Error> {
@@ -519,8 +549,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
-        let text = body_text(res).await;
-        assert!(text.contains("not found"));
+        let error = &body_json(res).await["error"];
+        assert_eq!(error["code"], "model_not_found");
+        assert_eq!(error["type"], "invalid_request_error");
+        assert!(error["message"].as_str().unwrap().contains("not found"));
     }
 
     #[tokio::test]
@@ -651,7 +683,7 @@ mod tests {
         let body = serde_json::json!({
             "model": "mock",
             "input": "x",
-            "encoding_format": "base64"
+            "encoding_format": "int8"
         });
         let res = app
             .oneshot(
@@ -665,6 +697,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn embeddings_errors_are_json() {
+        for (body, status) in [
+            (r#"{"input":"x","dimensions":4}"#, 400),
+            (r#"{"input":"x","unknown":1}"#, 422),
+            (r#"{"input":[1,2]}"#, 422),
+            ("not json", 400),
+        ] {
+            let res = router(test_state())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/embeddings")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), status, "{body}");
+            let json = body_json(res).await;
+            assert_eq!(json["error"]["type"], "invalid_request_error");
+            assert!(json["error"]["message"].is_string());
+        }
     }
 
     #[tokio::test]
@@ -819,6 +877,8 @@ mod tests {
             input: EmbeddingInput::Texts(vec!["a".into()]),
             encoding_format: None,
             input_type: Some("document".into()),
+            dimensions: None,
+            user: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["input"][0], "a");

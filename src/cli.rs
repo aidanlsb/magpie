@@ -160,7 +160,7 @@ fn cmd_embed(
     let req: EmbeddingsRequest = read_json_stdin().context("parse embeddings request JSON")?;
     let validated = validate_embeddings_request(&cfg.model_id, &req).map_err(cli_validation_err)?;
     let embedder = lazy_embedder(cfg.embed_params());
-    let resp = run_embeddings(&embedder, &validated.texts, validated.input_type)?;
+    let resp = run_embeddings(&embedder, &validated)?;
     write_json_stdout(&resp)?;
     Ok(())
 }
@@ -247,14 +247,14 @@ pub fn embed_once(
     req: &EmbeddingsRequest,
 ) -> Result<crate::protocol::EmbeddingsResponse> {
     let validated = validate_embeddings_request(served_model, req).map_err(cli_validation_err)?;
-    run_embeddings(embedder, &validated.texts, validated.input_type)
+    run_embeddings(embedder, &validated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::embed::MockEmbedder;
-    use crate::protocol::EmbeddingInput;
+    use crate::protocol::{EmbeddingInput, EmbeddingVector};
 
     #[test]
     fn embed_cli_json_roundtrip() {
@@ -283,6 +283,8 @@ mod tests {
             input: EmbeddingInput::Text("hi".into()),
             encoding_format: None,
             input_type: None,
+            dimensions: None,
+            user: None,
         };
         let err = embed_once("mock", &embedder, &req).unwrap_err();
         assert!(err.to_string().contains("not found"));
@@ -296,10 +298,12 @@ mod tests {
             input: EmbeddingInput::Texts(vec!["q".into()]),
             encoding_format: Some("float".into()),
             input_type: Some("query".into()),
+            dimensions: None,
+            user: None,
         };
         let resp = embed_once("mock", &embedder, &req).unwrap();
         assert_eq!(resp.data.len(), 1);
-        assert!(!resp.data[0].embedding.is_empty());
+        assert!(matches!(&resp.data[0].embedding, EmbeddingVector::Float(v) if v.len() == 8));
     }
 
     #[test]

@@ -19,6 +19,6 @@ pub use ops::{
     run_embeddings, validate_embeddings_request, EmbeddingsValidationError, ValidatedEmbeddings,
 };
 pub use protocol::{
-    EmbeddingData, EmbeddingInput, EmbeddingInputType, EmbeddingsRequest, EmbeddingsResponse,
-    HealthResponse,
+    EmbeddingData, EmbeddingInput, EmbeddingInputType, EmbeddingVector, EmbeddingsRequest,
+    EmbeddingsResponse, EncodingFormat, ErrorDetail, ErrorResponse, HealthResponse,
 };
