@@ -298,12 +298,15 @@ mod tests {
     async fn health_ok_without_loading() {
         let loads = Arc::new(AtomicUsize::new(0));
         let loads2 = Arc::clone(&loads);
-        let lazy = LazyEmbedder::testing("google/embeddinggemma-2:256", move || {
+        let lazy = LazyEmbedder::testing("Qwen/Qwen3-Embedding-0.6B:256", move || {
             loads2.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(MockEmbedder::new("google/embeddinggemma-2:256", 8)) as Box<dyn Embedder>)
+            Ok(
+                Box::new(MockEmbedder::new("Qwen/Qwen3-Embedding-0.6B:256", 8))
+                    as Box<dyn Embedder>,
+            )
         });
         assert!(!lazy.is_loaded());
-        let state = state_with(Arc::new(lazy), "google/embeddinggemma-2:256");
+        let state = state_with(Arc::new(lazy), "Qwen/Qwen3-Embedding-0.6B:256");
         let app = router(state);
         let res = app
             .oneshot(
@@ -317,7 +320,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let json = body_json(res).await;
         assert_eq!(json["status"], "ok");
-        assert_eq!(json["model"], "google/embeddinggemma-2:256");
+        assert_eq!(json["model"], "Qwen/Qwen3-Embedding-0.6B:256");
         assert_eq!(json["ready"], false);
         assert_eq!(loads.load(Ordering::SeqCst), 0);
     }
@@ -380,15 +383,15 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_uses_raw_path_verbatim() {
-        let rec = Arc::new(RecordingEmbedder::new("google/embeddinggemma-2:256"));
+        let rec = Arc::new(RecordingEmbedder::new("Qwen/Qwen3-Embedding-0.6B:256"));
         let state = state_with(
             Arc::clone(&rec) as Arc<dyn Embedder>,
-            "google/embeddinggemma-2:256",
+            "Qwen/Qwen3-Embedding-0.6B:256",
         );
         let app = router(state);
-        let input = "title: none | text: my document";
+        let input = "my document";
         let body = serde_json::json!({
-            "model": "google/embeddinggemma-2:256",
+            "model": "Qwen/Qwen3-Embedding-0.6B:256",
             "input": input
         });
         let res = app
@@ -410,8 +413,8 @@ mod tests {
     #[tokio::test]
     async fn embeddings_omitted_model_uses_served() {
         let embedder: Arc<dyn Embedder> =
-            Arc::new(MockEmbedder::new("google/embeddinggemma-2:256", 8));
-        let state = state_with(embedder, "google/embeddinggemma-2:256");
+            Arc::new(MockEmbedder::new("Qwen/Qwen3-Embedding-0.6B:256", 8));
+        let state = state_with(embedder, "Qwen/Qwen3-Embedding-0.6B:256");
         let app = router(state);
         let body = serde_json::json!({ "input": "hi" });
         let res = app
@@ -427,7 +430,7 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let json = body_json(res).await;
-        assert_eq!(json["model"], "google/embeddinggemma-2:256");
+        assert_eq!(json["model"], "Qwen/Qwen3-Embedding-0.6B:256");
     }
 
     #[tokio::test]
@@ -477,7 +480,7 @@ mod tests {
         let app = router(state);
         // Alias is not accepted — must be exact canonical id.
         let body = serde_json::json!({
-            "model": "embeddinggemma-2",
+            "model": "qwen3-embedding-0.6b",
             "input": "hi"
         });
         let res = app
@@ -497,11 +500,11 @@ mod tests {
     #[tokio::test]
     async fn embeddings_dim_suffix_mismatch_404() {
         let embedder: Arc<dyn Embedder> =
-            Arc::new(MockEmbedder::new("google/embeddinggemma-2:256", 8));
-        let state = state_with(embedder, "google/embeddinggemma-2:256");
+            Arc::new(MockEmbedder::new("Qwen/Qwen3-Embedding-0.6B:256", 8));
+        let state = state_with(embedder, "Qwen/Qwen3-Embedding-0.6B:256");
         let app = router(state);
         let body = serde_json::json!({
-            "model": "google/embeddinggemma-2",
+            "model": "Qwen/Qwen3-Embedding-0.6B",
             "input": "hi"
         });
         let res = app

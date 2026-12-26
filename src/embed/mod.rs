@@ -25,7 +25,7 @@ pub const EMBED_SUB_BATCH_SIZE: usize = 32;
 /// Implementations must return **unit-normalized** `f32` vectors.
 pub trait Embedder: Send + Sync {
     /// Stable canonical model identifier
-    /// (e.g. `google/embeddinggemma-2` or `google/embeddinggemma-2:256`).
+    /// (e.g. `Qwen/Qwen3-Embedding-0.6B` or `Qwen/Qwen3-Embedding-0.6B:256`).
     fn model_id(&self) -> &str;
 
     /// Embed document / passage texts (apply model-appropriate prefixes).
@@ -37,7 +37,7 @@ pub trait Embedder: Send + Sync {
     /// Embed texts **verbatim** with no query/document prompt insertion.
     ///
     /// Used by OpenAI-compatible `POST /v1/embeddings`. Callers that need task
-    /// prompts (e.g. EmbeddingGemma 2) must supply them in the input strings.
+    /// prompts must supply them in the input strings.
     fn embed_raw(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 
     /// Whether model weights are currently resident (for `/health`).

@@ -5,8 +5,6 @@ use anyhow::{bail, Result};
 /// How to prepare query / document text before embedding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptStyle {
-    /// EmbeddingGemma 2 named prompts (`Document` / `SearchQuery`).
-    EmbeddingGemma2,
     /// Nomic `search_document:` / `search_query:` prefixes.
     Nomic,
     /// Qwen3 instruct prefix on queries; documents unchanged.
@@ -18,7 +16,6 @@ pub enum PromptStyle {
 impl PromptStyle {
     pub fn prefix_document(self, text: &str) -> String {
         match self {
-            Self::EmbeddingGemma2 => format!("title: none | text: {text}"),
             Self::Qwen3 | Self::None => text.to_string(),
             Self::Nomic => format!("search_document: {text}"),
         }
@@ -26,7 +23,6 @@ impl PromptStyle {
 
     pub fn prefix_query(self, text: &str) -> String {
         match self {
-            Self::EmbeddingGemma2 => format!("task: search result | query: {text}"),
             Self::None => text.to_string(),
             Self::Nomic => format!("search_query: {text}"),
             Self::Qwen3 => format!(
@@ -90,17 +86,17 @@ impl ResolvedModel {
 fn catalog() -> &'static [ModelSpec] {
     &[
         ModelSpec {
-            alias: "embeddinggemma-2",
-            repo_id: "google/embeddinggemma-2",
-            gguf_repo: "ggml-org/embeddinggemma-2-GGUF",
-            gguf_file: "embeddinggemma-2-Q8_0.gguf",
-            prompt: PromptStyle::EmbeddingGemma2,
-            default_max_length: 2048,
+            alias: "qwen3-embedding-0.6b",
+            repo_id: "Qwen/Qwen3-Embedding-0.6B",
+            gguf_repo: "Qwen/Qwen3-Embedding-0.6B-GGUF",
+            gguf_file: "Qwen3-Embedding-0.6B-Q8_0.gguf",
+            prompt: PromptStyle::Qwen3,
+            default_max_length: 512,
             max_length_limit: 8192,
             dim: Some(DimSupport {
-                min: 128,
-                max: 768,
-                full: 768,
+                min: 1,
+                max: 1024,
+                full: 1024,
             }),
         },
         ModelSpec {
@@ -123,22 +119,12 @@ fn catalog() -> &'static [ModelSpec] {
             max_length_limit: 512,
             dim: None,
         },
-        ModelSpec {
-            alias: "qwen3-embedding-0.6b",
-            repo_id: "Qwen/Qwen3-Embedding-0.6B",
-            gguf_repo: "Qwen/Qwen3-Embedding-0.6B-GGUF",
-            gguf_file: "Qwen3-Embedding-0.6B-Q8_0.gguf",
-            prompt: PromptStyle::Qwen3,
-            default_max_length: 512,
-            max_length_limit: 8192,
-            dim: Some(DimSupport {
-                min: 1,
-                max: 1024,
-                full: 1024,
-            }),
-        },
     ]
 }
+
+const EMBEDDINGGEMMA2_UNAVAILABLE: &str = "EmbeddingGemma 2 is unavailable until a crates.io \
+llama-cpp-2 release supports its architecture (0.1.161 does not). Use qwen3-embedding-0.6b \
+(Qwen/Qwen3-Embedding-0.6B) instead.";
 
 /// Resolve a user-supplied `--model` / `MAGPIE_MODEL` value (alias or HF repo id).
 pub fn resolve_model(input: &str) -> Result<ResolvedModel> {
@@ -148,6 +134,14 @@ pub fn resolve_model(input: &str) -> Result<ResolvedModel> {
     }
     let lower = raw.to_ascii_lowercase();
 
+    if lower == "embeddinggemma-2"
+        || lower == "google/embeddinggemma-2"
+        || lower.contains("embeddinggemma-2")
+        || lower.contains("embeddinggemma2")
+    {
+        bail!("{EMBEDDINGGEMMA2_UNAVAILABLE}");
+    }
+
     for spec in catalog() {
         if lower == spec.alias || lower == spec.repo_id.to_ascii_lowercase() {
             return Ok(spec_to_resolved(spec));
@@ -155,19 +149,6 @@ pub fn resolve_model(input: &str) -> Result<ResolvedModel> {
     }
 
     // Heuristic routing for custom repos of a known family.
-    if lower.contains("embeddinggemma-2") || lower.contains("embeddinggemma2") {
-        return Ok(custom(
-            raw,
-            PromptStyle::EmbeddingGemma2,
-            2048,
-            8192,
-            Some(DimSupport {
-                min: 128,
-                max: 768,
-                full: 768,
-            }),
-        ));
-    }
     if lower.contains("nomic-embed-text-v2") || lower.contains("nomic-v2-moe") {
         return Ok(custom(raw, PromptStyle::Nomic, 512, 512, None));
     }
@@ -237,15 +218,19 @@ mod tests {
 
     #[test]
     fn resolves_default_alias_and_repo() {
-        let a = resolve_model("embeddinggemma-2").unwrap();
-        assert_eq!(a.repo_id, "google/embeddinggemma-2");
-        assert_eq!(a.gguf_repo, "ggml-org/embeddinggemma-2-GGUF");
+        let a = resolve_model("qwen3-embedding-0.6b").unwrap();
+        assert_eq!(a.repo_id, "Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(a.gguf_repo, "Qwen/Qwen3-Embedding-0.6B-GGUF");
+        assert_eq!(a.prompt, PromptStyle::Qwen3);
 
-        let b = resolve_model("google/embeddinggemma-2").unwrap();
+        let b = resolve_model("Qwen/Qwen3-Embedding-0.6B").unwrap();
         assert_eq!(b.gguf_file, a.gguf_file);
-        assert_eq!(a.storage_model_id(None), "google/embeddinggemma-2");
-        assert_eq!(a.storage_model_id(Some(768)), "google/embeddinggemma-2");
-        assert_eq!(a.storage_model_id(Some(256)), "google/embeddinggemma-2:256");
+        assert_eq!(a.storage_model_id(None), "Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(a.storage_model_id(Some(1024)), "Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(
+            a.storage_model_id(Some(256)),
+            "Qwen/Qwen3-Embedding-0.6B:256"
+        );
     }
 
     #[test]
@@ -261,25 +246,34 @@ mod tests {
     }
 
     #[test]
+    fn embeddinggemma2_is_unavailable() {
+        for input in [
+            "embeddinggemma-2",
+            "google/embeddinggemma-2",
+            "org/my-embeddinggemma-2-finetune",
+        ] {
+            let err = resolve_model(input).unwrap_err().to_string();
+            assert!(
+                err.contains("EmbeddingGemma 2 is unavailable"),
+                "unexpected error for {input}: {err}"
+            );
+            assert!(err.contains("0.1.161"));
+        }
+    }
+
+    #[test]
     fn heuristic_routes_custom_repos() {
-        let m = resolve_model("org/my-embeddinggemma-2-finetune").unwrap();
-        assert_eq!(m.prompt, PromptStyle::EmbeddingGemma2);
-        assert_eq!(m.gguf_repo, "org/my-embeddinggemma-2-finetune");
+        let m = resolve_model("org/my-qwen3-embedding-finetune").unwrap();
+        assert_eq!(m.prompt, PromptStyle::Qwen3);
+        assert_eq!(m.gguf_repo, "org/my-qwen3-embedding-finetune");
         assert_eq!(m.gguf_file, None);
-        assert_eq!(m.repo_id, "org/my-embeddinggemma-2-finetune");
+        assert_eq!(m.repo_id, "org/my-qwen3-embedding-finetune");
     }
 
     #[test]
     fn unknown_model_errors() {
         let err = resolve_model("totally-unknown-model").unwrap_err();
         assert!(err.to_string().contains("unknown model"));
-    }
-
-    #[test]
-    fn gemma_prompts() {
-        let prompt = PromptStyle::EmbeddingGemma2;
-        assert_eq!(prompt.prefix_document("hi"), "title: none | text: hi");
-        assert_eq!(prompt.prefix_query("hi"), "task: search result | query: hi");
     }
 
     #[test]

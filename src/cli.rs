@@ -26,13 +26,13 @@ pub struct Cli {
 pub enum Commands {
     /// Download/initialize the embedding model into the cache (idempotent).
     Setup {
-        /// Model alias or Hugging Face repo id (default: google/embeddinggemma-2).
+        /// Model alias or Hugging Face repo id (default: Qwen/Qwen3-Embedding-0.6B).
         #[arg(long, env = "MAGPIE_MODEL", default_value = DEFAULT_MODEL)]
         model: String,
-        /// Matryoshka output dimension (model-dependent; e.g. 128..=768 for EmbeddingGemma 2).
+        /// Matryoshka output dimension (model-dependent; e.g. 1..=1024 for Qwen3-0.6B).
         #[arg(long, env = "MAGPIE_DIM")]
         dim: Option<usize>,
-        /// Tokenizer truncation length (model-dependent default; e.g. 2048 for EmbeddingGemma 2).
+        /// Tokenizer truncation length (model-dependent default; e.g. 512 for Qwen3-0.6B).
         #[arg(long, env = "MAGPIE_MAX_LENGTH")]
         max_length: Option<usize>,
         /// Inference device: `auto` (Metal on macOS) or `cpu`.
@@ -279,7 +279,7 @@ mod tests {
     fn embed_cli_model_mismatch() {
         let embedder = MockEmbedder::new("mock", 8);
         let req = EmbeddingsRequest {
-            model: Some("embeddinggemma-2".into()),
+            model: Some("qwen3-embedding-0.6b".into()),
             input: EmbeddingInput::Text("hi".into()),
             encoding_format: None,
             input_type: None,
