@@ -14,9 +14,9 @@ categories = ["command-line-utilities", "science"]
 anyhow = "1"
 axum = { version = "0.8", default-features = true, features = ["json"] }
 clap = { version = "4", features = ["derive", "env"] }
-# llama.cpp bindings. No crates.io release up to 0.1.161 knows the EmbeddingGemma 2
-# architecture, so pin the git commit until one does.
-llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "6edb00f", default-features = false }
+# EmbeddingGemma 2 needs a newer llama.cpp than 0.1.161 ships; Magpie defaults
+# to Qwen3-Embedding-0.6B until a crates.io release adds that architecture.
+llama-cpp-2 = { version = "0.1.161", default-features = false }
 hf-hub = { version = "0.5", default-features = false, features = ["ureq", "rustls-tls"] }
 self_cell = "1"
 serde = { version = "1", features = ["derive"] }
